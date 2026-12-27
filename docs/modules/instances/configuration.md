@@ -155,19 +155,24 @@ host address in *`status.accessAddresses`* (`instance-access-static-address` or
 
 This lab feature is disabled by default. The worker reserves the `student/pytorch-dev` repository.
 Configure both values on **every worker replica** in the Operator chart. Replace the example with
-a verified registry digest for the student image and the exact personal GPUStack namespaces.
+a verified registry digest for the student image. Select the scope for personal workspaces.
 
 ```yaml
 worker:
   env:
     GPUSTACK_STUDENT_ROOT_IMAGE: "registry.example:5000/student/pytorch-dev@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    GPUSTACK_STUDENT_ROOT_NAMESPACES: "gpustack-user-12,gpustack-user-19"
+    GPUSTACK_STUDENT_ROOT_NAMESPACES: "all-personal"
 ```
 
-Both variables accept comma-separated entries without spaces. Each image must use
-`<registry>/student/pytorch-dev@sha256:<64 lowercase hex digits>`. Personal namespaces follow
-`gpustack-user-<principal ID>`. The worker rejects tags, wildcards, extra path prefixes and
-unapproved combinations for this repository. Other repositories retain the ordinary workflow.
+Use `all-personal` alone to enable the approved images for every existing and future
+`gpustack-user-<positive principal ID>` namespace. Organization and system namespaces remain
+excluded. To limit access to specific personal namespaces, use an exact comma-separated list
+such as `gpustack-user-12,gpustack-user-19`. An empty scope disables access.
+
+Each entry in the comma-separated image list must use
+`<registry>/student/pytorch-dev@sha256:<64 lowercase hex digits>`. The worker rejects tags,
+wildcards, extra path prefixes and unapproved combinations for this repository. Other
+repositories retain the ordinary workflow.
 
 Only trusted administrators should manage the worker, namespace grants and approved digests.
 This feature does not restrict access to ordinary images through other GPUStack interfaces.

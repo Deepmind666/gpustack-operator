@@ -25,7 +25,7 @@ var (
 	studentNamespace  = regexp.MustCompile(`^gpustack-user-[1-9][0-9]*$`)
 )
 
-// ValidateStudentRoot checks the administrator's image and personal namespace grants and
+// ValidateStudentRoot checks the administrator's image and personal namespace policy and
 // the restricted student template. Ordinary images use the standard Instance policy.
 func ValidateStudentRoot(inst *workercore.Instance) *field.Error {
 	spec := &inst.Spec
@@ -37,8 +37,9 @@ func ValidateStudentRoot(inst *workercore.Instance) *field.Error {
 		!slices.Contains(strings.Split(os.Getenv("GPUSTACK_STUDENT_ROOT_IMAGE"), ","), spec.Image) {
 		return field.Forbidden(field.NewPath("spec.image"), "student image requires an approved registry and SHA-256 digest")
 	}
+	scope := os.Getenv("GPUSTACK_STUDENT_ROOT_NAMESPACES")
 	if !studentNamespace.MatchString(inst.Namespace) ||
-		!slices.Contains(strings.Split(os.Getenv("GPUSTACK_STUDENT_ROOT_NAMESPACES"), ","), inst.Namespace) {
+		(scope != "all-personal" && !slices.Contains(strings.Split(scope, ","), inst.Namespace)) {
 		return field.Forbidden(field.NewPath("metadata.namespace"), "student root is disabled for this namespace")
 	}
 	switch {

@@ -27,10 +27,14 @@ func TestStudentRootAdmission(t *testing.T) {
 	inst.Spec.Ports = []workercore.InstancePort{{Name: "SSH", Port: 22, Protocol: core.ProtocolTCP}}
 	inst.Spec.SSHPublicKey = &core.LocalObjectReference{Name: inst.Name}
 	t.Setenv("GPUSTACK_STUDENT_ROOT_IMAGE", inst.Spec.Image)
-	t.Setenv("GPUSTACK_STUDENT_ROOT_NAMESPACES", inst.Namespace)
+	t.Setenv("GPUSTACK_STUDENT_ROOT_NAMESPACES", "all-personal")
 	require.NoError(t, hook.Default(ctx, inst))
 	_, err := hook.ValidateCreate(ctx, inst)
 	require.NoError(t, err)
+	org := inst.DeepCopy()
+	org.Namespace = "gpustack-team"
+	_, err = hook.ValidateCreate(ctx, org)
+	require.True(t, kerrors.IsInvalid(err))
 
 	stopped := inst.DeepCopy()
 	stopped.Spec.Stop = true
@@ -42,6 +46,10 @@ func TestStudentRootAdmission(t *testing.T) {
 	_, err = hook.ValidateUpdate(ctx, stopped, inst)
 	require.NoError(t, err)
 
+	t.Setenv("GPUSTACK_STUDENT_ROOT_NAMESPACES", "gpustack-user-1")
+	_, err = hook.ValidateUpdate(ctx, stopped, inst)
+	require.True(t, kerrors.IsInvalid(err))
+	t.Setenv("GPUSTACK_STUDENT_ROOT_NAMESPACES", "all-personal")
 	t.Setenv("GPUSTACK_STUDENT_ROOT_IMAGE", "")
 	_, err = hook.ValidateCreate(ctx, inst)
 	require.True(t, kerrors.IsInvalid(err))
