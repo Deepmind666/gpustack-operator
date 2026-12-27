@@ -8,6 +8,7 @@ pinning, SSH or registry credentials, and workspace or model volumes.
 - [Resource requests](#resource-requests)
 - [Node pinning](#node-pinning)
 - [SSH access](#ssh-access)
+- [Student root](#student-root)
 - [Private registries](#private-registries)
 - [Workspace and persistent volumes](#workspace-and-persistent-volumes)
 - [Additional volumes](#additional-volumes)
@@ -129,7 +130,7 @@ spec:
       capacity: 1Gi
 ```
 
-When *`spec.sshPublicKey`* is set, the operator adds an `sshd` sidecar (`instance-ssh-server-image`
+For ordinary images with *`spec.sshPublicKey`*, the operator adds an `sshd` sidecar (`instance-ssh-server-image`
 `Setting`) that enters `main`'s namespaces. On accelerated workspaces, `sshd` requests
 `device.gpustack.ai/<manufacturer>.visibility` matching `main`'s card count so the device plugin
 grants narrow cgroup access to `main`'s allocated device or partition without extra quota
@@ -149,6 +150,62 @@ ssh -i ~/.ssh/id_ed25519 -p 2222 root@127.0.0.1
 To expose SSH without port-forwarding, add `port: 22` under *`spec.ports`* and connect to the
 host address in *`status.accessAddresses`* (`instance-access-static-address` or
 `instance-access-wildcard-dns` `Setting`s) on the allocated NodePort in *`status.ports`*.
+
+## Student root
+
+This lab feature is disabled by default. The worker reserves the `student/pytorch-dev` repository.
+Configure both values on **every worker replica** in the Operator chart. Replace the example with
+a verified registry digest for the student image and the exact personal GPUStack namespaces.
+
+```yaml
+worker:
+  env:
+    GPUSTACK_STUDENT_ROOT_IMAGE: "registry.example:5000/student/pytorch-dev@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    GPUSTACK_STUDENT_ROOT_NAMESPACES: "gpustack-user-12,gpustack-user-19"
+```
+
+Both variables accept comma-separated entries without spaces. Each image must use
+`<registry>/student/pytorch-dev@sha256:<64 lowercase hex digits>`. Personal namespaces follow
+`gpustack-user-<principal ID>`. The worker rejects tags, wildcards, extra path prefixes and
+unapproved combinations for this repository. Other repositories retain the ordinary workflow.
+
+Only trusted administrators should manage the worker, namespace grants and approved digests.
+This feature does not restrict access to ordinary images through other GPUStack interfaces.
+
+In the existing `Instance` API, select the exact image, reference an `InstanceSSHPublicKey` with
+the same name as the instance, and declare only `{name: SSH, protocol: TCP, port: 22}` in
+*`spec.ports`*. Use a bounded ephemeral `/workspace` and CPU-only or exclusive whole cards.
+
+Leave *`spec.command`* and *`spec.env`* empty. Privileged mode, additional mounts, persistent
+volumes, RDMA, slices and partitions are rejected. CPU, RAM and local storage limits must be
+positive after defaulting. The memory-backed `/dev/shm` is capped at half the RAM limit or
+`4Gi`, whichever is smaller. Stopping removes local software and workspace data.
+
+The Pod has one container running as UID/GID 0 with `hostUsers: false`, private IPC, PID and
+network namespaces, no service account token, runtime-default seccomp and privilege escalation
+disabled. Its only capabilities are `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `SETGID`,
+`SETUID`, `SETPCAP`, `SYS_CHROOT` and `AUDIT_WRITE`.
+
+The image entrypoint must verify
+`GPUSTACK_STUDENT_ROOT=1`, a nonzero external UID for UID 0 in `/proc/self/uid_map`, and the
+read-only key file `/var/run/sshd-authorized-keys/authorized_keys` before starting key-only
+OpenSSH on TCP 2222. These checks also prevent a normal launch on an older Operator. The
+NodePort Service forwards port 22 to 2222. A TCP readiness probe checks the listener.
+
+Run the fake-client checks on Linux with the repository's lazy linker setting.
+
+```bash
+go test -ldflags='-extldflags=-Wl,-z,lazy' ./pkg/worker/controllers/worker ./pkg/worker/webhooks/worker -run StudentRoot
+```
+
+Before rollout, verify user namespace and volume support on isolated
+nodes, inspect the live Pod and UID map, check key rejection and successful SSH package
+installation, then verify GPU assignment and cross-user network isolation separately.
+The local tests cannot establish those runtime properties.
+
+Admission and every new Pod launch check the worker grants. For rotation, list both approved
+digests during migration. Updating grants leaves running Pods intact. Stop affected instances
+before revoking access or downgrading the Operator and save any required files first.
 
 ## Private registries
 

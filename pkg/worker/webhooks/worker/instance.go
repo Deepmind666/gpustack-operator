@@ -109,6 +109,9 @@ func (r *InstanceWebhook) ValidateCreate(ctx context.Context, obj runtime.Object
 	}
 
 	var errs field.ErrorList
+	if denied := workerctrl.ValidateStudentRoot(inst); denied != nil {
+		errs = append(errs, denied)
+	}
 	if instType != nil && instType.Spec.Inactive {
 		errs = append(errs, field.Forbidden(
 			field.NewPath("spec.type"), fmt.Sprintf("instance type %s is inactive", instType.Name),
@@ -174,6 +177,12 @@ func (r *InstanceWebhook) ValidateUpdate(ctx context.Context, oldObj, newObj run
 	starting := stopped && !inst.Spec.Stop
 
 	var errs field.ErrorList
+	// Recheck stopped edits and starts. Revocation must not block stops or finalizer updates.
+	if stopped && !kubemeta.DeepEqual(inst.Spec, instOld.Spec) {
+		if denied := workerctrl.ValidateStudentRoot(inst); denied != nil {
+			errs = append(errs, denied)
+		}
+	}
 
 	// Validate filed modification,
 	// only can be modified when the instance is stopped,

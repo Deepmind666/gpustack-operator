@@ -1,8 +1,10 @@
 # GPU Instances
 
 An `Instance` runs an interactive container workspace in a Kubernetes `Pod` on whole, sliced, or
-partitioned accelerators, or on CPU-only capacity. When you attach an `InstanceSSHPublicKey`, the
-operator adds an SSH sidecar that enters the workload container.
+partitioned accelerators, or on CPU-only capacity. For ordinary images, attaching an
+`InstanceSSHPublicKey` adds an SSH sidecar that enters the workload container. The optional
+[student root mode](configuration.md#student-root) runs SSH inside an approved image with a
+private user namespace.
 
 ## Contents
 

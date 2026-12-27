@@ -398,6 +398,18 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	// Create the Pod if not exists.
 	if pod == nil {
+		// Recheck before every launch, including previously admitted objects and restarts
+		// after an administrator revoked a grant. Stops and deletion always remain available.
+		if denied := ValidateStudentRoot(inst); denied != nil {
+			status := workercore.InstanceStatus{Phase: "NotReady", PhaseMessage: denied.Error()}
+			if !kubemeta.DeepEqual(&inst.Status, &status) {
+				inst.Status = status
+				if err = r.Client.Status().Update(ctx, inst); err != nil {
+					return objectWriteResult(logger, err, "report student root denial", _requeueAfterConflict)
+				}
+			}
+			return ctrl.Result{}, nil
+		}
 		// An accelerated type sizes its Pod (accelerator resource names, RuntimeClass, and the
 		// sliced-vs-whole-card shape) from Status.Detail. Creating a Pod before the reconciler has
 		// computed Detail would stamp a missing RuntimeClass and bogus resource names, so requeue
@@ -632,6 +644,11 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 
+	// A student instance has no SSH endpoint until the in-container listener is ready.
+	if studentRepository.MatchString(inst.Spec.Image) && instStatus.Phase != InstancePhaseReady {
+		instStatus.Ports = nil
+	}
+
 	if kubemeta.DeepEqual(&inst.Status, instStatus) {
 		logger.V(3).Info("instance status up to date")
 		return ctrl.Result{}, nil
@@ -660,6 +677,7 @@ func (r *InstanceReconciler) convertPodFromInstance(
 	models map[int]*modelArtifactWeights,
 ) *core.Pod {
 	needSSHD := inst.Spec.SSHPublicKey != nil && inst.Spec.SSHPublicKey.Name != ""
+	studentRoot := studentRepository.MatchString(inst.Spec.Image)
 
 	overcommit := settings.InstanceGeneralResourcesOvercommit.ShouldValueBool(ctx)
 
@@ -718,7 +736,7 @@ func (r *InstanceReconciler) convertPodFromInstance(
 	}
 	containers := []core.Container{mainC}
 
-	if needSSHD {
+	if needSSHD && !studentRoot {
 		// SSHD container.
 		sshdC := core.Container{
 			Name:            "sshd",
@@ -834,6 +852,12 @@ func (r *InstanceReconciler) convertPodFromInstance(
 			}(),
 			Containers: containers,
 		},
+	}
+
+	if studentRoot {
+		hasAccelerator := instType.Spec.Acceleratable && inst.Spec.Resources.Accelerator != nil &&
+			inst.Spec.Resources.Accelerator.Sign() > 0
+		configureStudentPod(pod, hasAccelerator)
 	}
 
 	// Ensure runtime class.
@@ -1085,11 +1109,15 @@ func (r *InstanceReconciler) convertServiceFromInstance(
 
 	for i := range inst.Spec.Ports {
 		p := inst.Spec.Ports[i]
+		target := p.Port
+		if studentRepository.MatchString(inst.Spec.Image) && p.Port == 22 && p.Protocol == core.ProtocolTCP {
+			target = studentSSHPort
+		}
 		svc.Spec.Ports = append(svc.Spec.Ports, core.ServicePort{
 			Name:       getPortName(p),
 			Port:       p.Port,
 			Protocol:   p.Protocol,
-			TargetPort: intstr.FromInt32(p.Port),
+			TargetPort: intstr.FromInt32(target),
 		})
 	}
 
