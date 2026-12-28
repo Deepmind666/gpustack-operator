@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	core "k8s.io/api/core/v1"
@@ -14,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -24,16 +26,18 @@ import (
 )
 
 const (
-	pendingGuard     = "gpustack.ai/confirm-unscheduled"
-	snapshotPod      = "gpustack.ai/saved-pod"
-	snapshotRun      = "gpustack.ai/saved-run"
-	diskNextSnapshot = "gpustack.ai/next-snapshot"
-	diskFencedPod    = "gpustack.ai/unused-disk-pod"
+	pendingGuard         = "gpustack.ai/confirm-unscheduled"
+	snapshotPod          = "gpustack.ai/saved-pod"
+	snapshotRun          = "gpustack.ai/saved-run"
+	diskNextSnapshot     = "gpustack.ai/next-snapshot"
+	diskPreviousSnapshot = "gpustack.ai/previous-candidate"
+	diskFencedPod        = "gpustack.ai/unused-disk-pod"
 )
 
 var (
-	errSavePending  = errors.New("waiting for a restorable system disk snapshot")
-	errUnusedFenced = errors.New("unused disk launch fenced")
+	errSavePending   = errors.New("waiting for a restorable system disk snapshot")
+	errSnapshotLimit = errors.New("waiting to retire a superseded system disk snapshot")
+	errUnusedFenced  = errors.New("unused disk launch fenced")
 )
 
 // Read the live objects before accepting any previous save or deleting a Pod.
@@ -55,12 +59,19 @@ func (r *InstanceReconciler) reconcileDiskStop(ctx context.Context, cached *work
 		r.pendingDiskSnapshots.Delete(ctrlcli.ObjectKeyFromObject(inst))
 		return ctrl.Result{}, ctx.Err()
 	}
+	delay := 5 * time.Second
 	message := "Waiting for the saved instance to release compute."
 	if saveErr != nil {
+		delay = max(delay, diskAPIDelay(saveErr))
 		message = "System disk save failed. The instance is retained. Check disk space and storage. Retrying."
-		if errors.Is(saveErr, errSavePending) || errors.Is(saveErr, errDiskAllocating) {
+		switch {
+		case errors.Is(saveErr, errSnapshotLimit):
+			delay = max(delay, 30*time.Second)
+			message = fmt.Sprintf("Two unconfirmed snapshots. Check content and deletion access. Retrying in %d seconds.", delay/time.Second)
+			ctrl.LoggerFrom(ctx).V(2).Info("waiting for system disk snapshot cleanup", "reason", saveErr.Error())
+		case errors.Is(saveErr, errSavePending) || errors.Is(saveErr, errDiskAllocating):
 			message = saveErr.Error()
-		} else {
+		default:
 			ctrl.LoggerFrom(ctx).Error(saveErr, "system disk stop blocked", "run", launch.Run)
 		}
 	}
@@ -79,7 +90,7 @@ func (r *InstanceReconciler) reconcileDiskStop(ctx context.Context, cached *work
 			return ctrl.Result{}, err
 		}
 	}
-	return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	return ctrl.Result{RequeueAfter: delay}, nil
 }
 
 func (r *InstanceReconciler) stopDiskPod(ctx context.Context, inst *workercore.Instance, launch *systemdisk.Launch) (bool, error) {
@@ -228,6 +239,12 @@ func (r *InstanceReconciler) recordDiskStop(ctx context.Context, inst *workercor
 	updated := inst.DeepCopy()
 	delete(updated.Annotations, diskUnstarted)
 	updated.Annotations[diskStopped] = launch.Run
+	// A confirmed checkpoint is never eligible for candidate recycling,
+	// even if deleting its writer fails and a fresh save is needed.
+	if unused == "" && updated.Annotations[diskPin] != "" && os.Getenv(snapshotClass) != "" {
+		delete(updated.Annotations, diskPreviousSnapshot)
+		updated.Annotations[diskNextSnapshot] = string(uuid.NewUUID())
+	}
 	if unused == "" {
 		delete(updated.Annotations, diskUnused)
 	} else {
@@ -372,12 +389,11 @@ func (r *InstanceReconciler) flushDisk(ctx context.Context, pod *core.Pod, l *sy
 // Losing it (including on restart) costs a fresh checkpoint, never a stale
 // acknowledgement. No API write is required to discard a failed attempt.
 type pendingDiskSnapshot struct {
-	name string
-	uid  types.UID
+	Name string
+	UID  types.UID
 }
 
-// A snapshot of a previous run is never replaced by a failed save. Each
-// checkpoint belongs to the Instance and is collected only with its owner.
+// A snapshot of a previous run is never replaced by a failed save.
 func (r *InstanceReconciler) saveDisk(
 	ctx context.Context, inst *workercore.Instance, pod *core.Pod, pvc *core.PersistentVolumeClaim, l *systemdisk.Launch,
 	attempt pendingDiskSnapshot,
@@ -401,7 +417,7 @@ func (r *InstanceReconciler) saveDisk(
 	if os.Getenv(snapshotClass) == "" {
 		return nil
 	}
-	// Remember one candidate per run across retries and controller restarts.
+	// Remember the current candidate across retries and controller restarts.
 	// A name identifies a snapshot to inspect, never permission to accept it.
 	id := inst.Annotations[diskNextSnapshot]
 	if id == "" {
@@ -410,19 +426,15 @@ func (r *InstanceReconciler) saveDisk(
 	key := ctrlcli.ObjectKey{Namespace: inst.Namespace, Name: "gs-save-" + id}
 	snap := snapshotResource("VolumeSnapshot")
 	if err := r.APIReader.Get(ctx, key, snap); err != nil {
-		if kerrors.IsNotFound(err) && attempt.uid == "" {
+		if kerrors.IsNotFound(err) && attempt.UID == "" {
 			return r.createDiskSnapshot(ctx, inst, pod, pvc, l, key.Name)
 		}
 		return err
 	}
-	if attempt.uid != "" && (key.Name != attempt.name || snap.GetUID() != attempt.uid) {
+	if attempt.UID != "" && (key.Name != attempt.Name || snap.GetUID() != attempt.UID) {
 		return errors.New("pending snapshot changed")
 	}
-	a := snap.GetAnnotations()
-	if !meta.IsControlledBy(snap, inst) || snap.GetUID() == "" || a[snapshotRun] != l.Run || a[diskOrigin] != l.Origin ||
-		a[snapshotPod] != string(pod.UID) ||
-		a[diskPin] != l.ClaimUID || snapshotField(snap, "spec", "source", "persistentVolumeClaimName") != pvc.Name ||
-		snapshotField(snap, "spec", "volumeSnapshotClassName") != os.Getenv(snapshotClass) || snap.GetDeletionTimestamp() != nil {
+	if !matchesDiskSnapshot(snap, inst, pod, pvc, l) || snap.GetDeletionTimestamp() != nil {
 		return errors.New("unexpected system disk snapshot")
 	}
 	ready, _, _ := unstructured.NestedBool(snap.Object, "status", "readyToUse")
@@ -438,28 +450,85 @@ func (r *InstanceReconciler) saveDisk(
 		return errors.New("snapshot failed or timed out")
 	}
 	if !ready {
-		if attempt.uid != "" {
+		if attempt.UID != "" {
 			r.pendingDiskSnapshots.Store(ctrlcli.ObjectKeyFromObject(inst), attempt)
 		}
 		return errSavePending
 	}
 	if err := r.verifySnapshot(ctx, snap, pv); err != nil {
+		if inst.Annotations[diskPreviousSnapshot] != "" {
+			return errors.Join(errSnapshotLimit, err)
+		}
 		return err
 	}
-	if attempt.uid != "" {
+	if attempt.UID != "" {
 		return nil
 	}
 
 	// Verification recovered, but the writer could have changed since the
 	// previous attempt. Reserve a fresh name before issuing another Create.
+	if err := r.retireDiskCandidate(ctx, inst, pod, pvc, l, snap); err != nil {
+		return err
+	}
+	previous, err := json.Marshal(pendingDiskSnapshot{Name: key.Name, UID: snap.GetUID()})
+	if err != nil {
+		return err
+	}
 	id = string(uuid.NewUUID())
 	next := inst.DeepCopy()
+	next.Annotations[diskPreviousSnapshot] = string(previous)
 	next.Annotations[diskNextSnapshot] = id
 	if err := r.Client.Update(ctx, next); err != nil {
 		return err
 	}
 	*inst = *next
 	return r.createDiskSnapshot(ctx, inst, pod, pvc, l, "gs-save-"+id)
+}
+
+func matchesDiskSnapshot(snap *unstructured.Unstructured, inst *workercore.Instance,
+	pod *core.Pod, pvc *core.PersistentVolumeClaim, l *systemdisk.Launch,
+) bool {
+	owner := meta.GetControllerOf(snap)
+	a := snap.GetAnnotations()
+	return len(snap.GetOwnerReferences()) == 1 && owner != nil && owner.UID == inst.UID &&
+		owner.Name == inst.Name && owner.Kind == "Instance" && owner.APIVersion == workercore.GroupVersion.String() &&
+		snap.GetUID() != "" && a[snapshotRun] == l.Run && a[diskOrigin] == l.Origin && a[snapshotPod] == string(pod.UID) &&
+		a[diskPin] == l.ClaimUID && snapshotField(snap, "spec", "source", "persistentVolumeClaimName") == pvc.Name &&
+		snapshotField(snap, "spec", "volumeSnapshotClassName") == os.Getenv(snapshotClass)
+}
+
+// Only the superseded, unconfirmed candidate of this writer is expendable.
+// Wait for observed deletion before reserving another name. A crash cannot
+// increase the two-candidate limit or select a confirmed recovery point.
+func (r *InstanceReconciler) retireDiskCandidate(ctx context.Context, inst *workercore.Instance, pod *core.Pod,
+	pvc *core.PersistentVolumeClaim, l *systemdisk.Launch, current *unstructured.Unstructured,
+) error {
+	saved := inst.Annotations[diskPreviousSnapshot]
+	if saved == "" {
+		return nil
+	}
+	var old pendingDiskSnapshot
+	if json.Unmarshal([]byte(saved), &old) != nil || !strings.HasPrefix(old.Name, "gs-save-") ||
+		len(validation.IsDNS1123Subdomain(old.Name)) > 0 || old.UID == "" || old.Name == current.GetName() || old.UID == current.GetUID() {
+		return errors.Join(errSnapshotLimit, errors.New("invalid superseded snapshot identity"))
+	}
+	snap := snapshotResource("VolumeSnapshot")
+	if err := r.APIReader.Get(ctx, ctrlcli.ObjectKey{Namespace: inst.Namespace, Name: old.Name}, snap); err != nil {
+		if kerrors.IsNotFound(err) {
+			return nil
+		}
+		return errors.Join(errSnapshotLimit, err)
+	}
+	if snap.GetUID() != old.UID || !matchesDiskSnapshot(snap, inst, pod, pvc, l) || snap.GetResourceVersion() == "" {
+		return errors.Join(errSnapshotLimit, errors.New("refusing to retire a changed snapshot"))
+	}
+	if snap.GetDeletionTimestamp() == nil {
+		version := snap.GetResourceVersion()
+		if err := r.Client.Delete(ctx, snap, ctrlcli.Preconditions{UID: &old.UID, ResourceVersion: &version}); err != nil {
+			return errors.Join(errSnapshotLimit, err)
+		}
+	}
+	return errSnapshotLimit
 }
 
 func (r *InstanceReconciler) createDiskSnapshot(ctx context.Context, inst *workercore.Instance, pod *core.Pod,
@@ -480,7 +549,7 @@ func (r *InstanceReconciler) createDiskSnapshot(ctx context.Context, inst *worke
 	if snap.GetUID() == "" {
 		return errors.New("missing system snapshot UID")
 	}
-	r.pendingDiskSnapshots.Store(ctrlcli.ObjectKeyFromObject(inst), pendingDiskSnapshot{name: name, uid: snap.GetUID()})
+	r.pendingDiskSnapshots.Store(ctrlcli.ObjectKeyFromObject(inst), pendingDiskSnapshot{Name: name, UID: snap.GetUID()})
 	return errSavePending
 }
 
@@ -490,7 +559,9 @@ func (r *InstanceReconciler) verifySnapshot(ctx context.Context, snap *unstructu
 	if name == "" {
 		return errors.New("snapshot has no bound content")
 	}
-	if err := r.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: name}, content); err != nil {
+	if err := retryDiskAPI(ctx, 2, func() error {
+		return r.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: name}, content)
+	}); err != nil {
 		return err
 	}
 	ready, _, _ := unstructured.NestedBool(content.Object, "status", "readyToUse")

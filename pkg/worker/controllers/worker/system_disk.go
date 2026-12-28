@@ -15,10 +15,10 @@ import (
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
-	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -169,10 +169,11 @@ func matchesDisk(pvc *core.PersistentVolumeClaim, inst *workercore.Instance, lau
 }
 
 var (
-	errDiskUnallocated = errors.New("system disk has never been allocated")
-	errDiskAllocating  = errors.New("waiting for the original system disk allocation to be confirmed")
-	errDiskQuota       = errors.New("system disk quota exceeded")
-	errDiskForbidden   = errors.New("system disk allocation denied")
+	errDiskUnallocated    = errors.New("system disk has never been allocated")
+	errDiskAllocating     = errors.New("waiting for the original system disk allocation to be confirmed")
+	errDiskQuota          = errors.New("system disk quota exceeded")
+	errDiskForbidden      = errors.New("system disk allocation denied")
+	errDiskRequestChanged = errors.New("system disk allocation changed")
 )
 
 type diskThrottleError struct{ delay time.Duration }
@@ -187,27 +188,74 @@ func firstDiskAllocation(inst *workercore.Instance, l *systemdisk.Launch) bool {
 		((l.Run == l.Origin && inst.Annotations[diskStopped] == "") || inst.Annotations[diskUnallocated] == l.Origin)
 }
 
-// Persist an explicit rejection even when the user's stop raced with Create.
-// Timeouts and uncertain replies keep the intent until a live read finds the claim.
+// Retry only idempotent operations. A PVC Create timeout remains ambiguous.
+func retryDiskAPI(ctx context.Context, attempts int, call func() error) error {
+	for delay := 50 * time.Millisecond; ; delay *= 2 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := call()
+		attempts--
+		if attempts == 0 || !transientDiskAPIError(err) {
+			return err
+		}
+		// Hand long delays back to the work queue so other Instances can run.
+		after := diskAPIDelay(err)
+		if after > time.Second {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(max(delay, after)):
+		}
+	}
+}
+
+func diskAPIDelay(err error) time.Duration {
+	seconds, _ := kerrors.SuggestsClientDelay(err)
+	return time.Duration(seconds) * time.Second
+}
+
+func transientDiskAPIError(err error) bool {
+	return kerrors.IsConflict(err) || kerrors.IsTooManyRequests(err) || kerrors.IsServiceUnavailable(err) ||
+		kerrors.IsInternalError(err) || kerrors.IsServerTimeout(err) || kerrors.IsTimeout(err)
+}
+
+type diskRejection struct {
+	uid          types.UID
+	run, attempt string
+	reason       error
+}
+
+// Keep an explicit rejection across reconciliation attempts if the API stays
+// unavailable. On process loss only the durable creation intent remains.
 func (r *InstanceReconciler) rejectDiskAllocation(ctx context.Context, inst *workercore.Instance, run string, reason error) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	rejected := diskRejection{uid: inst.UID, run: run, attempt: inst.Annotations[diskAttempt], reason: reason}
+	r.pendingDiskRejections.Store(ctrlcli.ObjectKeyFromObject(inst), rejected)
+	return r.recordDiskRejection(ctx, inst, rejected)
+}
+
+func (r *InstanceReconciler) recordDiskRejection(ctx context.Context, inst *workercore.Instance, rejected diskRejection) error {
+	key := ctrlcli.ObjectKeyFromObject(inst)
+	err := retryDiskAPI(ctx, 3, func() error {
 		current := new(workercore.Instance)
-		if err := r.APIReader.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), current); err != nil {
+		if err := r.APIReader.Get(ctx, key, current); err != nil {
 			return err
 		}
 		launch, err := diskIdentity(current)
-		if err != nil || launch == nil || launch.Run != run || current.UID != inst.UID ||
-			current.Annotations[diskCreating] != run || current.Annotations[diskPin] != "" ||
-			current.Annotations[diskAttempt] != inst.Annotations[diskAttempt] {
-			return errors.New("system disk allocation changed")
+		if err != nil || launch == nil || launch.Run != rejected.run || current.UID != rejected.uid ||
+			current.Annotations[diskCreating] != rejected.run || current.Annotations[diskPin] != "" ||
+			rejected.attempt == "" || current.Annotations[diskAttempt] != rejected.attempt {
+			return errDiskRequestChanged
 		}
 		delete(current.Annotations, diskCreating)
 		delete(current.Annotations, diskAttempt)
 		var limited *diskThrottleError
 		switch {
-		case errors.As(reason, &limited):
+		case errors.As(rejected.reason, &limited):
 			current.Annotations[diskRetryAt] = time.Now().Add(limited.delay).UTC().Format(time.RFC3339Nano)
-		case errors.Is(reason, errDiskQuota):
+		case errors.Is(rejected.reason, errDiskQuota):
 			current.Annotations[diskRejected] = "quota"
 		default:
 			current.Annotations[diskRejected] = "forbidden"
@@ -218,6 +266,10 @@ func (r *InstanceReconciler) rejectDiskAllocation(ctx context.Context, inst *wor
 		*inst = *current
 		return nil
 	})
+	if err == nil || errors.Is(err, errDiskRequestChanged) || kerrors.IsNotFound(err) {
+		r.pendingDiskRejections.CompareAndDelete(key, rejected)
+	}
+	return err
 }
 
 func (r *InstanceReconciler) diskClaim(ctx context.Context,
@@ -405,6 +457,7 @@ func (r *InstanceReconciler) attachSystemDisk(ctx context.Context, inst *workerc
 		// Retire the last acknowledgement before creating another writer.
 		delete(inst.Annotations, diskStopped)
 		delete(inst.Annotations, diskNextSnapshot)
+		delete(inst.Annotations, diskPreviousSnapshot)
 		delete(inst.Annotations, diskFencedPod)
 		inst.Annotations[diskUnstarted] = launch.Run
 		if inst.Annotations[diskUnused] == launch.ClaimUID+":unused" {

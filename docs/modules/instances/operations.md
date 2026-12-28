@@ -47,6 +47,10 @@ again once quota is available. A confirmed cancellation without a claim reserves
 An explicit rate limit (HTTP 429) allows a delayed retry or immediate cancellation.
 A missing pinned disk blocks recovery.
 
+The controller retries recording an explicit rejection against the same Instance UID, run
+and allocation request. It never resubmits a create just to record the rejection. If the
+controller exits before any write succeeds, the outstanding request still needs verification.
+
 An unknown create result blocks stop and final deletion until the claim appears. Check the
 API server and storage records before intervening. New claims temporarily reference the
 Instance UID. The worker removes that reference after pinning the claim UID and before a Pod
@@ -74,14 +78,14 @@ Optionally require a CSI checkpoint by setting `GPUSTACK_SYSTEM_DISK_SNAPSHOT_CL
 Use a matching driver and `Delete` policy. Verify snapshot creation, deletion, content reads and
 a test restore. The controller waits for a matching ready snapshot before releasing compute.
 
-The controller polls one pending snapshot. If it cannot verify the bound content, it checks
-that same candidate again, even across controller restarts. Restore access to the content
-and check the volume handle and driver. The Pod stays live while verification is blocked.
+The controller retries a temporary content read failure once during verification. If a save
+fails or the controller restarts, the Pod stays live. The controller checks the same snapshot
+until its bound content is readable. A fresh flush and snapshot must cover subsequent writes.
 
-After a save error, failed Pod deletion or controller restart, a live writer requires a fresh
-flush and snapshot. The earlier snapshot cannot acknowledge the latest writes. Checkpoints
-remain until Instance deletion. Allow for this extra storage when planning capacity.
-Recovery is manual.
+A stop can have two unconfirmed snapshots. Before creating a third, the controller checks
+the newer one and removes the superseded candidate by owner and UID. At the limit it waits
+30 seconds before retrying. Check snapshot read and delete access, the volume handle and
+driver. Confirmed recovery points remain until Instance deletion. Recovery is manual.
 
 ### Step 2: Edit stopped workspace
 
