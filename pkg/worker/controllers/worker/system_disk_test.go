@@ -41,7 +41,12 @@ func diskFixture(t *testing.T) (*workercore.Instance, *InstanceReconciler, *core
 		{Name: originEnv, Value: first},
 		{Name: "GPUSTACK_RUN_ID", Value: first},
 	}
-	class := &storage.StorageClass{ObjectMeta: meta.ObjectMeta{Name: "exclusive"}, ReclaimPolicy: ptr.To(core.PersistentVolumeReclaimDelete)}
+	class := &storage.StorageClass{
+		ObjectMeta:        meta.ObjectMeta{Name: "exclusive"},
+		ReclaimPolicy:     ptr.To(core.PersistentVolumeReclaimDelete),
+		VolumeBindingMode: ptr.To(storage.VolumeBindingWaitForFirstConsumer),
+		Provisioner:       "test.csi",
+	}
 	cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithStatusSubresource(&workercore.Instance{}).WithObjects(inst, class).WithInterceptorFuncs(ctrlinterceptor.Funcs{
 		Create: func(ctx context.Context, c ctrlcli.WithWatch, obj ctrlcli.Object, opts ...ctrlcli.CreateOption) error {
 			obj.SetUID(types.UID("disk-id"))
@@ -102,6 +107,19 @@ func TestSystemDiskLifecycle(t *testing.T) {
 	require.False(t, pending)
 	_, err = r.diskClaim(ctx, inst, &launch)
 	require.Error(t, err)
+}
+
+func TestSystemDiskWaitsForImmediateBinding(t *testing.T) {
+	inst, r, pod := diskFixture(t)
+	ctx := t.Context()
+	class := new(storage.StorageClass)
+	require.NoError(t, r.Client.Get(ctx, ctrlcli.ObjectKey{Name: "exclusive"}, class))
+	class.VolumeBindingMode = ptr.To(storage.VolumeBindingImmediate)
+	require.NoError(t, r.Client.Update(ctx, class))
+	require.ErrorContains(t, r.attachSystemDisk(ctx, inst, pod, false), "waiting for private disk binding")
+	bindTestDisk(t, r, inst)
+	require.NoError(t, r.attachSystemDisk(ctx, inst, pod, false))
+	require.NotNil(t, pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
 }
 
 func TestSystemDiskFailsClosed(t *testing.T) {

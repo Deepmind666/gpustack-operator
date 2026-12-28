@@ -525,6 +525,12 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 
+	if inst.Annotations[diskPin] != "" {
+		if err = r.allowDiskScheduling(ctx, inst, pod); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	// Fetch the backing Service.
 	svc := new(core.Service)
 	err = r.Client.Get(ctx, req.NamespacedName, svc,

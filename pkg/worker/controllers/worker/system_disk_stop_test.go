@@ -94,8 +94,10 @@ func testRunningDisk(t *testing.T) (*workercore.Instance, *InstanceReconciler, *
 	inst, r, pod := diskFixture(t)
 	bindTestDisk(t, r, inst)
 	require.NoError(t, r.attachSystemDisk(ctx, inst, pod, false))
-	pod.Spec.NodeName = "node1"
 	require.NoError(t, r.Client.Create(ctx, pod))
+	require.NoError(t, r.allowDiskScheduling(ctx, inst, pod))
+	pod.Spec.NodeName = "node1"
+	require.NoError(t, r.Client.Update(ctx, pod))
 	inst.Spec.Stop = true
 	require.NoError(t, r.Client.Update(ctx, inst))
 	return inst, r, pod
@@ -179,4 +181,40 @@ func TestSystemDiskStopWaitsForVerifiedSnapshot(t *testing.T) {
 	require.Equal(t, l.Run, inst.Annotations[diskStopped])
 	require.Empty(t, inst.Annotations[diskUnused])
 	require.NoError(t, r.Client.Get(ctx, key, snap))
+}
+
+func TestSystemDiskStopInterruptedBeforeCreate(t *testing.T) {
+	ctx := t.Context()
+	inst, r, pod := diskFixture(t)
+	l, err := diskIdentity(inst)
+	require.NoError(t, err)
+	_, err = r.diskClaim(ctx, inst, l)
+	require.NoError(t, err)
+	// Stop after persisting the first pin but before rendering a Pod.
+	_, err = r.stopDiskPod(ctx, inst, l)
+	require.NoError(t, err)
+	require.Equal(t, "disk-id:unused", inst.Annotations[diskUnused])
+	inst.Spec.Env[2].Value = "cccccccccccc4ccc8ccccccccccccccc"
+	require.NoError(t, r.Client.Update(ctx, inst))
+	require.NoError(t, r.attachSystemDisk(ctx, inst, pod, false))
+	require.Contains(t, pod.Spec.SchedulingGates, core.PodSchedulingGate{Name: diskUnstarted})
+	l, err = diskIdentity(inst)
+	require.NoError(t, err)
+	// Failed Pod creation on retry also preserves the original grant.
+	_, err = r.stopDiskPod(ctx, inst, l)
+	require.NoError(t, err)
+	require.Equal(t, "disk-id:unused", inst.Annotations[diskUnused])
+	require.Equal(t, l.Run, inst.Annotations[diskStopped])
+}
+
+func TestSystemDiskUnknownWriterCannotBeReinitialized(t *testing.T) {
+	inst, r, pod := testRunningDisk(t)
+	require.Empty(t, inst.Annotations[diskUnstarted])
+	require.NotContains(t, pod.Spec.SchedulingGates, core.PodSchedulingGate{Name: diskUnstarted})
+	require.NoError(t, r.Client.Delete(t.Context(), pod))
+	l, err := diskIdentity(inst)
+	require.NoError(t, err)
+	_, err = r.stopDiskPod(t.Context(), inst, l)
+	require.ErrorContains(t, err, "missing Pod")
+	require.Empty(t, inst.Annotations[diskUnused])
 }

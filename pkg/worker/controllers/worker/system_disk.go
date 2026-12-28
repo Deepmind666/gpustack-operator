@@ -35,6 +35,7 @@ const (
 	diskGPU       = "GPUSTACK_SYSTEM_DISK_ACCELERATOR_RUNTIME"
 	diskVolume    = "private-system-disk"
 	diskUnused    = "gpustack.ai/unused-disk"
+	diskUnstarted = "gpustack.ai/disk-before-scheduling"
 	diskStopped   = "gpustack.ai/saved-run"
 	diskSyncImage = "GPUSTACK_SYSTEM_DISK_SYNC_IMAGE"
 	snapshotClass = "GPUSTACK_SYSTEM_DISK_SNAPSHOT_CLASS"
@@ -192,6 +193,7 @@ func (r *InstanceReconciler) diskClaim(ctx context.Context,
 			inst.Annotations = map[string]string{}
 		}
 		inst.Annotations[diskPin] = string(pvc.UID)
+		inst.Annotations[diskUnstarted] = launch.Run
 		if err = r.Client.Update(ctx, inst); err != nil {
 			return nil, err
 		}
@@ -224,7 +226,7 @@ func (r *InstanceReconciler) attachSystemDisk(ctx context.Context, inst *workerc
 	if !validSaveConfig() {
 		return errors.New("private disk save configuration required")
 	}
-	if pvc.Status.Phase == core.ClaimBound || pvc.Spec.VolumeName != "" {
+	if pvc.Status.Phase == core.ClaimBound {
 		w := &modelArtifactWeights{}
 		if err = placeModelArtifactClaim(ctx, r.APIReader, pvc.Namespace, pvc.Name, 1, w); err != nil {
 			return err
@@ -233,17 +235,29 @@ func (r *InstanceReconciler) attachSystemDisk(ctx context.Context, inst *workerc
 			return errors.New(w.Message)
 		}
 		injectModelArtifactAffinity(pod, w.Affinity)
+	} else {
+		dynamic, lookupErr := modelArtifactClaimBindsOnFirstPod(ctx, r.APIReader, pvc)
+		if lookupErr != nil {
+			return lookupErr
+		}
+		if !dynamic || pvc.Spec.VolumeName != "" {
+			return errors.New("waiting for private disk binding and node affinity")
+		}
 	}
 	launch.ClaimUID = string(pvc.UID)
 	if inst.Annotations[diskStopped] != "" || inst.Annotations[diskUnused] == launch.ClaimUID+":unused" {
 		// Retire the last acknowledgement before creating another writer.
 		delete(inst.Annotations, diskStopped)
+		inst.Annotations[diskUnstarted] = launch.Run
 		if inst.Annotations[diskUnused] == launch.ClaimUID+":unused" {
 			inst.Annotations[diskUnused] = launch.ClaimUID + ":" + launch.Run
 		}
 		if err = r.Client.Update(ctx, inst); err != nil {
 			return err
 		}
+	}
+	if inst.Annotations[diskUnstarted] == launch.Run {
+		pod.Spec.SchedulingGates = append(pod.Spec.SchedulingGates, core.PodSchedulingGate{Name: diskUnstarted})
 	}
 	launch.Unused = inst.Annotations[diskUnused] == launch.ClaimUID+":"+launch.Run
 	descriptor, err := json.Marshal(launch)
@@ -274,6 +288,34 @@ func (r *InstanceReconciler) attachSystemDisk(ctx context.Context, inst *workerc
 		},
 	})
 	return nil
+}
+
+// Keep a new Pod unschedulable until the API has persisted that this run may
+// write. A failed Create therefore cannot be confused with a lost writer.
+func (r *InstanceReconciler) allowDiskScheduling(ctx context.Context, inst *workercore.Instance, pod *core.Pod) error {
+	gate := core.PodSchedulingGate{Name: diskUnstarted}
+	if !slices.Contains(pod.Spec.SchedulingGates, gate) {
+		return nil
+	}
+	launch, err := diskIdentity(inst)
+	if err != nil || launch == nil || !meta.IsControlledBy(pod, inst) || inst.Spec.Stop || pod.Spec.NodeName != "" {
+		return errors.New("unexpected private disk scheduling gate")
+	}
+	launch.ClaimUID = inst.Annotations[diskPin]
+	if !podMatchesLaunch(pod, launch, SystemDiskClaimPrefix+launch.Environment) {
+		return errors.New("private disk launch changed before scheduling")
+	}
+	if inst.Annotations[diskUnstarted] != "" {
+		if inst.Annotations[diskUnstarted] != launch.Run {
+			return errors.New("unconfirmed private disk launch")
+		}
+		delete(inst.Annotations, diskUnstarted)
+		if err = r.Client.Update(ctx, inst); err != nil {
+			return err
+		}
+	}
+	pod.Spec.SchedulingGates = slices.DeleteFunc(pod.Spec.SchedulingGates, func(g core.PodSchedulingGate) bool { return g == gate })
+	return r.Client.Update(ctx, pod)
 }
 
 // Allow kubelet to stop the main process and detach its writable filesystem.

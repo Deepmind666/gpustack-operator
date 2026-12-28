@@ -81,13 +81,14 @@ func (r *InstanceReconciler) stopDiskPod(ctx context.Context, inst *workercore.I
 			return true, nil
 		}
 		// A stop can reach the controller before the first Pod has even been rendered.
-		if (inst.Annotations[diskPin] == "" && launch.Run == launch.Origin) || inst.Annotations[diskStopped] != "" {
+		if inst.Annotations[diskUnstarted] == launch.Run || inst.Annotations[diskStopped] != "" ||
+			(inst.Annotations[diskPin] == "" && launch.Run == launch.Origin) {
 			pvc, claimErr := r.diskClaim(ctx, inst, launch)
 			if claimErr != nil {
 				return false, claimErr
 			}
 			unused := inst.Annotations[diskUnused]
-			if launch.Run == launch.Origin {
+			if launch.Run == launch.Origin || unused == string(pvc.UID)+":"+launch.Run {
 				unused = string(pvc.UID) + ":unused"
 			}
 			return false, r.recordDiskStop(ctx, inst, launch, unused)
@@ -162,6 +163,7 @@ func (r *InstanceReconciler) releasePendingGuard(ctx context.Context, pod *core.
 }
 
 func (r *InstanceReconciler) recordDiskStop(ctx context.Context, inst *workercore.Instance, launch *systemdisk.Launch, unused string) error {
+	delete(inst.Annotations, diskUnstarted)
 	inst.Annotations[diskStopped] = launch.Run
 	if unused == "" {
 		delete(inst.Annotations, diskUnused)
