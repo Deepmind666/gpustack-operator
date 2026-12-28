@@ -187,10 +187,11 @@ func (h *activityHistory) observe(pod *core.Pod, r *workercore.InstanceResources
 	}
 	seen := make(map[string]bool)
 	complete := a.ExpectedCards > 0
+	validGrants, busy := true, false
 	for _, g := range grants["main"].Devices.Groups {
 		for _, grant := range g.Accelerators {
 			if grant.Mode != workercore.DeviceAllocationModeExclusive || grant.ID == "" || seen[grant.ID] {
-				complete = false
+				validGrants = false
 				continue
 			}
 			seen[grant.ID] = true
@@ -200,12 +201,12 @@ func (h *activityHistory) observe(pod *core.Pod, r *workercore.InstanceResources
 			if c.MainCoresPercent == nil {
 				complete = false
 			} else if *c.MainCoresPercent > 0 {
-				a.MainGPUActive = ptr.To(true)
+				busy = true
 			}
 		}
 	}
-	if complete && int64(len(seen)) == a.ExpectedCards && a.MainGPUActive == nil {
-		a.MainGPUActive = ptr.To(false)
+	if validGrants && (busy || complete && int64(len(seen)) == a.ExpectedCards) {
+		a.MainGPUActive = ptr.To(busy)
 	}
 	a.CPU.State, a.IO.State = "unknown", "unknown"
 	if since.IsZero() || stats == nil || stats.PodRef.UID != string(pod.UID) {
