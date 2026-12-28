@@ -17,7 +17,7 @@ func run(args []string) error {
 	if len(args) != 3 {
 		return errors.New("expected save ROOT VERSION_JSON or open ROOT REQUEST_JSON")
 	}
-	s := systemdisk.Store{Root: args[1], Limit: systemdisk.DefaultLimit}
+	s := systemdisk.Store{Root: args[1]}
 	switch args[0] {
 	case "save":
 		var v systemdisk.Version

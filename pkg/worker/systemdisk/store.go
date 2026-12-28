@@ -10,14 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
 	"syscall"
 )
-
-// DefaultLimit includes the unpacked base. Operators can lower the limit.
-const DefaultLimit int64 = 40_000_000_000
 
 var (
 	identity    = regexp.MustCompile("^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$")
@@ -49,21 +47,20 @@ type Version struct {
 // Store needs an administrator-owned filesystem with POSIX locking, hard links,
 // directory fsync and atomic rename. No workload may write to this directory.
 type Store struct {
-	Root  string
-	Limit int64
+	Root string
 }
 
 func (s Store) dir(t Target) (string, error) {
 	if t.Cluster <= 0 || t.Owner <= 0 || !identity.MatchString(t.Environment) ||
 		!digest.MatchString(t.Base) || t.Platform != "linux/amd64" ||
-		t.BaseBytes <= 0 || t.BaseBytes > s.Limit || s.Limit > DefaultLimit || !filepath.IsAbs(s.Root) {
+		t.BaseBytes <= 0 || !filepath.IsAbs(s.Root) {
 		return "", errMismatch
 	}
 	info, err := os.Lstat(s.Root)
 	if err != nil {
 		return "", err
 	}
-	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+	if !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
 		return "", errors.New("expected private system disk root")
 	}
 	return filepath.Join(s.Root, fmt.Sprintf("%d-%d-%s", t.Cluster, t.Owner, t.Environment)), nil
@@ -71,8 +68,8 @@ func (s Store) dir(t Target) (string, error) {
 
 func (s Store) valid(v Version) bool {
 	return identity.MatchString(v.Run) && digest.MatchString(v.Digest) &&
-		(v.Parent == "" || digest.MatchString(v.Parent)) && v.Size > 0 && v.Size <= s.Limit &&
-		v.ExpandedBytes > 0 && v.ExpandedBytes <= s.Limit-v.BaseBytes
+		(v.Parent == "" || digest.MatchString(v.Parent)) && v.Size > 0 && v.Size < math.MaxInt64 &&
+		v.ExpandedBytes > 0
 }
 
 func sum(b []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(b)) }
@@ -191,13 +188,13 @@ func (s Store) Save(v Version, src io.Reader) (string, error) {
 	if !s.valid(v) {
 		return "", errMismatch
 	}
-	if err = os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err = os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return "", err
 	}
 	if err = syncDir(s.Root); err != nil {
 		return "", err
 	}
-	lock, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return "", err
 	}

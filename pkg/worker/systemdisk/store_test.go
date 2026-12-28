@@ -12,11 +12,11 @@ import (
 func sample(t *testing.T) (Store, Version, []byte) {
 	t.Helper()
 	root := t.TempDir()
-	if err := os.Chmod(root, 0700); err != nil {
+	if err := os.Chmod(root, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	payload := []byte("opaque OCI contents")
-	return Store{root, DefaultLimit}, Version{
+	return Store{Root: root}, Version{
 		Target: Target{Cluster: 3, Owner: 7, Environment: "aaaaaaaaaaaa4aaabaaaaaaaaaaaaaaa", Platform: "linux/amd64", Base: sum([]byte("base")), BaseBytes: 30_000_000_000},
 		Run:    "bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb", Digest: sum(payload), Size: int64(len(payload)), ExpandedBytes: 10_000_000_000,
 	}, payload
@@ -40,11 +40,11 @@ func TestSaveAndReopen(t *testing.T) {
 	if _, err = s.Save(v, bytes.NewReader([]byte("x"))); err == nil {
 		t.Fatal("published partial write")
 	}
-	v.ExpandedBytes++
+	v.ExpandedBytes = 0
 	if _, err = s.Save(v, bytes.NewReader([]byte("new"))); err == nil {
-		t.Fatal("published over limit")
+		t.Fatal("published invalid size")
 	}
-	v.ExpandedBytes--
+	v.ExpandedBytes = 80_000_000_000
 	newer, err := s.Save(v, bytes.NewReader([]byte("new")))
 	if err != nil || newer == ref {
 		t.Fatalf("retry: %s %v", newer, err)
@@ -82,7 +82,7 @@ func TestRejectMismatches(t *testing.T) {
 		}
 	}
 	dir, _ := s.dir(v.Target)
-	if err = os.WriteFile(filepath.Join(dir, "blob-"+v.Digest), []byte("corrupt"), 0600); err != nil {
+	if err = os.WriteFile(filepath.Join(dir, "blob-"+v.Digest), []byte("corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err = s.Open(v.Target, ref); err == nil {
