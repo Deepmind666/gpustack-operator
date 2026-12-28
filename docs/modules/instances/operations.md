@@ -42,6 +42,11 @@ verifies the run, Pod UID, claim UID and bound volume. On failure it retains the
 retry in `status.phaseMessage`. Check disk space and storage connectivity. Applications must
 finish writing their data before the user requests a stop.
 
+Stop never provisions storage. If the first claim exceeds quota, stop the request and start
+again once quota is available. A confirmed cancellation without a claim reserves no capacity.
+If a create reply is uncertain, the controller waits for the original claim. Check the API
+server and storage records before intervening. A missing pinned disk blocks recovery.
+
 A launch cancelled before scheduling may initialize only its original unused claim on retry.
 If the guest image fails to pull after scheduling, the ready helper can confirm the claim is
 still empty and block that Pod from starting. Initialization and cancellation take the same
@@ -63,8 +68,12 @@ Mixing versions can prevent startup or leave a running Pod waiting for its origi
 Optionally require a CSI checkpoint by setting `GPUSTACK_SYSTEM_DISK_SNAPSHOT_CLASS` at launch.
 Use a matching driver and `Delete` policy. Verify snapshot creation, deletion, content reads and
 a test restore. The controller waits for a matching ready snapshot before releasing compute.
-If Pod deletion fails and the writer is still live, the next attempt flushes again and takes
-a new snapshot. Earlier checkpoints remain until Instance deletion. Recovery is manual.
+
+While a snapshot is pending the same controller polls its UID. If saving, recording a stop
+or deleting the Pod fails while the writer remains live, the next attempt flushes again and
+takes a fresh snapshot. A controller restart also requires a fresh attempt for a live writer.
+Earlier checkpoints remain until Instance deletion. Allow for this extra storage when planning
+capacity. Recovery is manual.
 
 ### Step 2: Edit stopped workspace
 

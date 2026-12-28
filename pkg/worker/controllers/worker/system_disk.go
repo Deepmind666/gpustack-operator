@@ -16,6 +16,7 @@ import (
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -25,22 +26,25 @@ import (
 )
 
 const (
-	originEnv     = "GPUSTACK_SYSTEM_DISK_ORIGIN"
-	diskPin       = "gpustack.ai/system-disk-uid"
-	diskOwner     = "gpustack.ai/system-disk-owner"
-	diskOrigin    = "gpustack.ai/system-disk-origin"
-	diskStorage   = "GPUSTACK_SYSTEM_DISK_STORAGE_CLASS"
-	diskRequest   = "GPUSTACK_SYSTEM_DISK_REQUEST"
-	diskRuntime   = "GPUSTACK_SYSTEM_DISK_RUNTIME"
-	diskGPU       = "GPUSTACK_SYSTEM_DISK_ACCELERATOR_RUNTIME"
-	diskVolume    = "private-system-disk"
-	diskControl   = "private-disk-control"
-	diskUnused    = "gpustack.ai/unused-disk"
-	diskUnstarted = "gpustack.ai/disk-before-scheduling"
-	diskStopped   = "gpustack.ai/saved-run"
-	diskSyncImage = "GPUSTACK_SYSTEM_DISK_SYNC_IMAGE"
-	snapshotClass = "GPUSTACK_SYSTEM_DISK_SNAPSHOT_CLASS"
-	syncName      = "system-disk-sync"
+	originEnv       = "GPUSTACK_SYSTEM_DISK_ORIGIN"
+	diskPin         = "gpustack.ai/system-disk-uid"
+	diskCreating    = "gpustack.ai/creating-disk"
+	diskRejected    = "gpustack.ai/rejected-disk"
+	diskUnallocated = "gpustack.ai/unallocated-disk"
+	diskOwner       = "gpustack.ai/system-disk-owner"
+	diskOrigin      = "gpustack.ai/system-disk-origin"
+	diskStorage     = "GPUSTACK_SYSTEM_DISK_STORAGE_CLASS"
+	diskRequest     = "GPUSTACK_SYSTEM_DISK_REQUEST"
+	diskRuntime     = "GPUSTACK_SYSTEM_DISK_RUNTIME"
+	diskGPU         = "GPUSTACK_SYSTEM_DISK_ACCELERATOR_RUNTIME"
+	diskVolume      = "private-system-disk"
+	diskControl     = "private-disk-control"
+	diskUnused      = "gpustack.ai/unused-disk"
+	diskUnstarted   = "gpustack.ai/disk-before-scheduling"
+	diskStopped     = "gpustack.ai/saved-run"
+	diskSyncImage   = "GPUSTACK_SYSTEM_DISK_SYNC_IMAGE"
+	snapshotClass   = "GPUSTACK_SYSTEM_DISK_SNAPSHOT_CLASS"
+	syncName        = "system-disk-sync"
 )
 
 func hasSystemDiskOrigin(inst *workercore.Instance) bool {
@@ -144,16 +148,73 @@ func matchesDisk(pvc *core.PersistentVolumeClaim, inst *workercore.Instance, lau
 		pvc.Annotations[diskOrigin] == launch.Origin && (pin == "" || pin == string(pvc.UID))
 }
 
+var (
+	errDiskUnallocated = errors.New("system disk has never been allocated")
+	errDiskAllocating  = errors.New("waiting for the original system disk allocation to be confirmed")
+	errDiskQuota       = errors.New("system disk quota exceeded")
+	errDiskForbidden   = errors.New("system disk allocation denied")
+)
+
+// A new run may allocate for the first time only after cancellation of a
+// verified unallocated launch. A pinned claim can never regain this grant.
+func firstDiskAllocation(inst *workercore.Instance, l *systemdisk.Launch) bool {
+	return inst.UID != "" && inst.Annotations[diskPin] == "" && inst.Annotations[diskUnused] == "" &&
+		inst.Annotations[diskUnstarted] == "" && inst.Status.Phase != InstancePhaseReady &&
+		((l.Run == l.Origin && inst.Annotations[diskStopped] == "") || inst.Annotations[diskUnallocated] == l.Origin)
+}
+
+// Persist an explicit rejection even when the user's stop raced with Create.
+// Timeouts and uncertain replies keep the intent until a live read finds the claim.
+func (r *InstanceReconciler) rejectDiskAllocation(ctx context.Context, inst *workercore.Instance, run string, reason error) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := new(workercore.Instance)
+		if err := r.APIReader.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), current); err != nil {
+			return err
+		}
+		if current.UID != inst.UID || current.Annotations[diskCreating] != run || current.Annotations[diskPin] != "" {
+			return errors.New("system disk allocation changed")
+		}
+		delete(current.Annotations, diskCreating)
+		current.Annotations[diskRejected] = "forbidden"
+		if errors.Is(reason, errDiskQuota) {
+			current.Annotations[diskRejected] = "quota"
+		}
+		if err := r.Client.Update(ctx, current); err != nil {
+			return err
+		}
+		*inst = *current
+		return nil
+	})
+}
+
 func (r *InstanceReconciler) diskClaim(ctx context.Context,
 	inst *workercore.Instance, launch *systemdisk.Launch,
+) (*core.PersistentVolumeClaim, error) {
+	return r.resolveDiskClaim(ctx, inst, launch, !inst.Spec.Stop)
+}
+
+func (r *InstanceReconciler) resolveDiskClaim(ctx context.Context,
+	inst *workercore.Instance, launch *systemdisk.Launch, allocate bool,
 ) (*core.PersistentVolumeClaim, error) {
 	key := ctrlcli.ObjectKey{Namespace: inst.Namespace, Name: SystemDiskClaimPrefix + launch.Environment}
 	pvc := new(core.PersistentVolumeClaim)
 	class := os.Getenv(diskStorage)
 	err := r.APIReader.Get(ctx, key, pvc)
 	if kerrors.IsNotFound(err) {
-		if launch.Run != launch.Origin || inst.Annotations[diskPin] != "" || inst.UID == "" {
+		if !firstDiskAllocation(inst, launch) {
 			return nil, errors.New("original system disk not found")
+		}
+		if inst.Annotations[diskCreating] != "" {
+			return nil, errDiskAllocating
+		}
+		if !allocate {
+			return nil, errDiskUnallocated
+		}
+		switch inst.Annotations[diskRejected] {
+		case "quota":
+			return nil, errDiskQuota
+		case "forbidden":
+			return nil, errDiskForbidden
 		}
 		sc := new(storage.StorageClass)
 		if err = r.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: class}, sc); err != nil {
@@ -175,7 +236,24 @@ func (r *InstanceReconciler) diskClaim(ctx context.Context,
 			VolumeMode: ptr.To(core.PersistentVolumeFilesystem),
 			Resources:  core.VolumeResourceRequirements{Requests: core.ResourceList{core.ResourceStorage: req}},
 		}
+		// The resource version serializes a stale start with a concurrent
+		// cancellation. A stop must observe this intent before accepting an
+		// absent claim as proof that no create is in flight.
+		if inst.Annotations == nil {
+			inst.Annotations = map[string]string{}
+		}
+		inst.Annotations[diskCreating] = launch.Run
+		if err = r.Client.Update(ctx, inst); err != nil {
+			return nil, err
+		}
 		if err = r.Client.Create(ctx, pvc); err != nil {
+			if kerrors.IsForbidden(err) || kerrors.IsInvalid(err) {
+				reason := errDiskForbidden
+				if strings.Contains(strings.ToLower(err.Error()), "quota") {
+					reason = errDiskQuota
+				}
+				return nil, errors.Join(reason, r.rejectDiskAllocation(ctx, inst, launch.Run, reason))
+			}
 			return nil, err
 		}
 	} else if err != nil {
@@ -188,12 +266,18 @@ func (r *InstanceReconciler) diskClaim(ctx context.Context,
 		return nil, errors.New("system disk ownership or storage changed")
 	}
 	if inst.Annotations[diskPin] == "" {
-		if launch.Run != launch.Origin {
+		if !firstDiskAllocation(inst, launch) {
 			return nil, errors.New("unverified original system disk")
 		}
 		if inst.Annotations == nil {
 			inst.Annotations = map[string]string{}
 		}
+		if launch.Run != launch.Origin {
+			inst.Annotations[diskUnused] = string(pvc.UID) + ":unused"
+		}
+		delete(inst.Annotations, diskCreating)
+		delete(inst.Annotations, diskRejected)
+		delete(inst.Annotations, diskUnallocated)
 		inst.Annotations[diskPin] = string(pvc.UID)
 		inst.Annotations[diskUnstarted] = launch.Run
 		if err = r.Client.Update(ctx, inst); err != nil {

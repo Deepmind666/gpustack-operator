@@ -12,6 +12,7 @@ import (
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
@@ -51,13 +52,14 @@ func (r *InstanceReconciler) reconcileDiskStop(ctx context.Context, cached *work
 	}
 	done, saveErr := r.stopDiskPod(ctx, inst, launch)
 	if ctx.Err() != nil {
+		r.pendingDiskSnapshots.Delete(ctrlcli.ObjectKeyFromObject(inst))
 		return ctrl.Result{}, ctx.Err()
 	}
 	message := "Waiting for the saved instance to release compute."
 	if saveErr != nil {
 		message = "System disk save failed. The instance is retained. Check disk space and storage. Retrying."
-		if errors.Is(saveErr, errSavePending) {
-			message = errSavePending.Error()
+		if errors.Is(saveErr, errSavePending) || errors.Is(saveErr, errDiskAllocating) {
+			message = saveErr.Error()
 		} else {
 			ctrl.LoggerFrom(ctx).Error(saveErr, "system disk stop blocked", "run", launch.Run)
 		}
@@ -73,6 +75,7 @@ func (r *InstanceReconciler) reconcileDiskStop(ctx context.Context, cached *work
 		inst.Status.Phase = InstancePhaseStopping
 		inst.Status.PhaseMessage = message
 		if err = r.Client.Status().Update(ctx, inst); err != nil {
+			r.pendingDiskSnapshots.Delete(ctrlcli.ObjectKeyFromObject(inst))
 			return ctrl.Result{}, err
 		}
 	}
@@ -80,19 +83,35 @@ func (r *InstanceReconciler) reconcileDiskStop(ctx context.Context, cached *work
 }
 
 func (r *InstanceReconciler) stopDiskPod(ctx context.Context, inst *workercore.Instance, launch *systemdisk.Launch) (bool, error) {
+	key := ctrlcli.ObjectKeyFromObject(inst)
+	// Consume the candidate before any operation that can fail. Only a
+	// successful observation of an in-progress snapshot can renew it.
+	pending, _ := r.pendingDiskSnapshots.LoadAndDelete(key)
+	attempt, _ := pending.(pendingDiskSnapshot)
 	pod := new(core.Pod)
-	err := r.APIReader.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), pod)
+	err := r.APIReader.Get(ctx, key, pod)
 	if kerrors.IsNotFound(err) {
+		// Stopping is lookup-only. A successful first claim may need pinning
+		// if stop raced with the response, but it must never be provisioned here.
+		pvc, claimErr := r.resolveDiskClaim(ctx, inst, launch, false)
+		if errors.Is(claimErr, errDiskUnallocated) {
+			if inst.Annotations[diskStopped] == launch.Run && inst.Annotations[diskUnallocated] == launch.Origin {
+				return true, nil
+			}
+			if inst.Annotations == nil {
+				inst.Annotations = map[string]string{}
+			}
+			inst.Annotations[diskUnallocated] = launch.Origin
+			delete(inst.Annotations, diskRejected)
+			return false, r.recordDiskStop(ctx, inst, launch, "")
+		}
+		if claimErr != nil {
+			return false, claimErr
+		}
 		if inst.Annotations[diskStopped] == launch.Run {
 			return true, nil
 		}
-		// A stop can reach the controller before the first Pod has even been rendered.
-		if inst.Annotations[diskUnstarted] == launch.Run || inst.Annotations[diskStopped] != "" ||
-			(inst.Annotations[diskPin] == "" && launch.Run == launch.Origin) {
-			pvc, claimErr := r.diskClaim(ctx, inst, launch)
-			if claimErr != nil {
-				return false, claimErr
-			}
+		if inst.Annotations[diskUnstarted] == launch.Run || inst.Annotations[diskStopped] != "" {
 			unused := inst.Annotations[diskUnused]
 			if launch.Run == launch.Origin || unused == string(pvc.UID)+":"+launch.Run {
 				unused = string(pvc.UID) + ":unused"
@@ -110,7 +129,7 @@ func (r *InstanceReconciler) stopDiskPod(ctx context.Context, inst *workercore.I
 	if pod.DeletionTimestamp != nil && !controllerutil.ContainsFinalizer(pod, pendingGuard) {
 		return false, nil
 	}
-	pvc, err := r.diskClaim(ctx, inst, launch)
+	pvc, err := r.resolveDiskClaim(ctx, inst, launch, false)
 	if err != nil {
 		return false, err
 	}
@@ -142,18 +161,13 @@ func (r *InstanceReconciler) stopDiskPod(ctx context.Context, inst *workercore.I
 	}
 	launch.Unused = inst.Annotations[diskUnused] == launch.ClaimUID+":"+launch.Run
 	unused := ""
-	err = r.saveDisk(ctx, inst, pod, pvc, launch)
+	err = r.saveDisk(ctx, inst, pod, pvc, launch, attempt)
 	switch {
 	case errors.Is(err, errUnusedFenced):
 		inst.Annotations[diskFencedPod] = string(pod.UID)
 		unused = launch.ClaimUID + ":unused"
 	case err != nil:
 		return false, err
-	case os.Getenv(snapshotClass) != "":
-		// Persist the next snapshot name atomically with the acknowledgement.
-		// Even a crash or lost Delete reply cannot reuse this ready snapshot
-		// while the original Pod is still running.
-		inst.Annotations[diskNextSnapshot] = string(uuid.NewUUID())
 	}
 	if err = r.recordDiskStop(ctx, inst, launch, unused); err != nil {
 		return false, err
@@ -210,14 +224,19 @@ func (r *InstanceReconciler) releasePendingGuard(ctx context.Context, pod *core.
 }
 
 func (r *InstanceReconciler) recordDiskStop(ctx context.Context, inst *workercore.Instance, launch *systemdisk.Launch, unused string) error {
-	delete(inst.Annotations, diskUnstarted)
-	inst.Annotations[diskStopped] = launch.Run
+	updated := inst.DeepCopy()
+	delete(updated.Annotations, diskUnstarted)
+	updated.Annotations[diskStopped] = launch.Run
 	if unused == "" {
-		delete(inst.Annotations, diskUnused)
+		delete(updated.Annotations, diskUnused)
 	} else {
-		inst.Annotations[diskUnused] = unused
+		updated.Annotations[diskUnused] = unused
 	}
-	return r.Client.Update(ctx, inst)
+	if err := r.Client.Update(ctx, updated); err != nil {
+		return err
+	}
+	*inst = *updated
+	return nil
 }
 
 func podMatchesLaunch(pod *core.Pod, l *systemdisk.Launch, claim string) bool {
@@ -348,10 +367,19 @@ func (r *InstanceReconciler) flushDisk(ctx context.Context, pod *core.Pod, l *sy
 	return ctx.Err()
 }
 
+// A pending handle is local to the controller that submitted the request.
+// Losing it (including on restart) costs a fresh checkpoint, never a stale
+// acknowledgement. No API write is required to discard a failed attempt.
+type pendingDiskSnapshot struct {
+	name string
+	uid  types.UID
+}
+
 // A snapshot of a previous run is never replaced by a failed save. Each
 // checkpoint belongs to the Instance and is collected only with its owner.
 func (r *InstanceReconciler) saveDisk(
 	ctx context.Context, inst *workercore.Instance, pod *core.Pod, pvc *core.PersistentVolumeClaim, l *systemdisk.Launch,
+	attempt pendingDiskSnapshot,
 ) error {
 	if pvc.Status.Phase != core.ClaimBound || pvc.Spec.VolumeName == "" {
 		return errors.New("system disk is not bound")
@@ -373,29 +401,37 @@ func (r *InstanceReconciler) saveDisk(
 		return nil
 	}
 	snap := snapshotResource("VolumeSnapshot")
-	id := inst.Annotations[diskNextSnapshot]
-	if id == "" {
-		id = l.Run
-	}
-	key := ctrlcli.ObjectKey{Namespace: inst.Namespace, Name: "gs-save-" + id}
 	class := os.Getenv(snapshotClass)
-	err := r.APIReader.Get(ctx, key, snap)
-	if kerrors.IsNotFound(err) {
+	key := ctrlcli.ObjectKey{Namespace: inst.Namespace, Name: attempt.name}
+	if attempt.uid == "" {
+		// The first attempt keeps the original name for operators. Never
+		// adopt an existing snapshot based only on its name or labels.
+		key.Name = "gs-save-" + l.Run
+		if err := r.APIReader.Get(ctx, key, snap); err == nil {
+			key.Name = "gs-save-" + string(uuid.NewUUID())
+			snap = snapshotResource("VolumeSnapshot")
+		} else if !kerrors.IsNotFound(err) {
+			return err
+		}
 		snap.SetNamespace(key.Namespace)
 		snap.SetName(key.Name)
 		snap.SetOwnerReferences([]meta.OwnerReference{*meta.NewControllerRef(inst, workercore.SchemeGroupVersionKind("Instance"))})
 		snap.SetAnnotations(map[string]string{snapshotRun: l.Run, snapshotPod: string(pod.UID), diskPin: l.ClaimUID, diskOrigin: l.Origin})
 		snap.Object["spec"] = map[string]any{"volumeSnapshotClassName": class, "source": map[string]any{"persistentVolumeClaimName": pvc.Name}}
-		if err = r.Client.Create(ctx, snap); err != nil {
+		if err := r.Client.Create(ctx, snap); err != nil {
 			return err
 		}
+		if snap.GetUID() == "" {
+			return errors.New("missing system snapshot UID")
+		}
+		r.pendingDiskSnapshots.Store(ctrlcli.ObjectKeyFromObject(inst), pendingDiskSnapshot{name: key.Name, uid: snap.GetUID()})
 		return errSavePending
 	}
-	if err != nil {
+	if err := r.APIReader.Get(ctx, key, snap); err != nil {
 		return err
 	}
 	a := snap.GetAnnotations()
-	if !meta.IsControlledBy(snap, inst) || snap.GetUID() == "" || a[snapshotRun] != l.Run || a[diskOrigin] != l.Origin ||
+	if !meta.IsControlledBy(snap, inst) || snap.GetUID() != attempt.uid || a[snapshotRun] != l.Run || a[diskOrigin] != l.Origin ||
 		a[snapshotPod] != string(pod.UID) ||
 		a[diskPin] != l.ClaimUID || snapshotField(snap, "spec", "source", "persistentVolumeClaimName") != pvc.Name ||
 		snapshotField(snap, "spec", "volumeSnapshotClassName") != class || snap.GetDeletionTimestamp() != nil {
@@ -407,13 +443,14 @@ func (r *InstanceReconciler) saveDisk(
 	if failed || (!ready && !created.IsZero() && time.Since(created.Time) > 5*time.Minute) {
 		if !ready {
 			uid, version := snap.GetUID(), snap.GetResourceVersion()
-			if err = r.Client.Delete(ctx, snap, ctrlcli.Preconditions{UID: &uid, ResourceVersion: &version}); err != nil {
+			if err := r.Client.Delete(ctx, snap, ctrlcli.Preconditions{UID: &uid, ResourceVersion: &version}); err != nil {
 				return err
 			}
 		}
 		return errors.New("snapshot failed or timed out")
 	}
 	if !ready {
+		r.pendingDiskSnapshots.Store(ctrlcli.ObjectKeyFromObject(inst), attempt)
 		return errSavePending
 	}
 	return r.verifySnapshot(ctx, snap, pv)

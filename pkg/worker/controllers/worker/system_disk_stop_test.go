@@ -176,8 +176,14 @@ func TestSystemDiskStopWaitsForVerifiedSnapshot(t *testing.T) {
 	_, err = r.stopDiskPod(ctx, inst, l)
 	require.ErrorContains(t, err, "no matching")
 	require.NoError(t, r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), pod))
+	// Correcting the old object cannot revive a failed save.
 	content.Object["spec"].(map[string]any)["source"] = map[string]any{"volumeHandle": "original"}
 	require.NoError(t, r.Client.Update(ctx, content))
+	_, err = r.stopDiskPod(ctx, inst, l)
+	require.ErrorIs(t, err, errSavePending)
+	_, err = r.stopDiskPod(ctx, inst, l)
+	require.ErrorIs(t, err, errSavePending)
+	readyNextCheckpoint(t, r, key)
 	done, err := r.stopDiskPod(ctx, inst, l)
 	require.NoError(t, err)
 	require.False(t, done)
@@ -330,6 +336,18 @@ func readyTestCheckpoint(t *testing.T, r *InstanceReconciler, snap *unstructured
 }
 
 func TestSystemDiskRetryAfterDeleteConflict(t *testing.T) {
+	testDiskRetryAfterFailure(t, "delete", false)
+}
+
+func TestSystemDiskRetryFailedSave(t *testing.T) {
+	for _, stage := range []string{"record", "flush"} {
+		t.Run(stage, func(t *testing.T) { testDiskRetryAfterFailure(t, stage, false) })
+		t.Run(stage+"-restart", func(t *testing.T) { testDiskRetryAfterFailure(t, stage, true) })
+	}
+}
+
+func testDiskRetryAfterFailure(t *testing.T, stage string, restart bool) {
+	t.Helper()
 	ctx := t.Context()
 	inst, r, pod := testRunningDisk(t, "private")
 	l, err := diskIdentity(inst)
@@ -346,30 +364,35 @@ func TestSystemDiskRetryAfterDeleteConflict(t *testing.T) {
 	first := snapshotResource("VolumeSnapshot")
 	require.NoError(t, r.Client.Get(ctx, key, first))
 	readyTestCheckpoint(t, r, first, "v1")
-	writer := r.Client
-	r.Client = diskDeleteConflict{writer}
+	writer, exec := r.Client, r.diskExec
+	switch stage {
+	case "delete":
+		r.Client = diskDeleteConflict{writer}
+	case "record":
+		r.Client = diskStopConflict{writer}
+	case "flush":
+		r.diskExec = func(context.Context, *core.Pod, string, []string) (string, error) { return "", syscall.EIO }
+	}
 	_, err = r.stopDiskPod(ctx, inst, l)
-	require.True(t, kerrors.IsConflict(err))
-	require.Empty(t, inst.Annotations[diskStopped])
+	if stage == "flush" {
+		require.ErrorIs(t, err, syscall.EIO)
+	} else {
+		require.True(t, kerrors.IsConflict(err))
+	}
+	require.NoError(t, writer.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), pod))
 	version = "v2"
-	// Simulate a controller restart. The old snapshot must remain, but the
-	// next stop attempt must take a fresh one before it can delete the writer.
-	r.Client = writer
+	if restart {
+		r = &InstanceReconciler{Client: writer, APIReader: writer}
+	}
+	r.Client, r.diskExec = writer, exec
+	inst = &workercore.Instance{ObjectMeta: meta.ObjectMeta{Namespace: inst.Namespace, Name: inst.Name}}
 	require.NoError(t, writer.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), inst))
 	_, err = r.stopDiskPod(ctx, inst, l)
 	require.ErrorIs(t, err, errSavePending)
 	require.Equal(t, "v2", flushed[len(flushed)-1])
 	require.Empty(t, inst.Annotations[diskStopped])
 	require.NoError(t, writer.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), pod))
-	snaps := &unstructured.UnstructuredList{}
-	snaps.SetGroupVersionKind(snapshotResource("VolumeSnapshotList").GroupVersionKind())
-	require.NoError(t, writer.List(ctx, snaps, ctrlcli.InNamespace(inst.Namespace)))
-	require.Len(t, snaps.Items, 2)
-	for i := range snaps.Items {
-		if snaps.Items[i].GetName() != key.Name {
-			readyTestCheckpoint(t, r, &snaps.Items[i], "v2")
-		}
-	}
+	readyNextCheckpoint(t, r, key)
 	_, err = r.stopDiskPod(ctx, inst, l)
 	require.NoError(t, err)
 	require.True(t, kerrors.IsNotFound(writer.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), pod)))
@@ -429,4 +452,17 @@ func TestSystemDiskStopRejectsChangedBase(t *testing.T) {
 	require.NoError(t, r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), pod))
 	require.Nil(t, pod.DeletionTimestamp)
 	require.Empty(t, changed.Annotations[diskUnused])
+}
+
+func readyNextCheckpoint(t *testing.T, r *InstanceReconciler, key ctrlcli.ObjectKey) {
+	t.Helper()
+	snaps := &unstructured.UnstructuredList{}
+	snaps.SetGroupVersionKind(snapshotResource("VolumeSnapshotList").GroupVersionKind())
+	require.NoError(t, r.Client.List(t.Context(), snaps, ctrlcli.InNamespace(key.Namespace)))
+	require.Len(t, snaps.Items, 2)
+	for i := range snaps.Items {
+		if snaps.Items[i].GetName() != key.Name {
+			readyTestCheckpoint(t, r, &snaps.Items[i], "v2")
+		}
+	}
 }

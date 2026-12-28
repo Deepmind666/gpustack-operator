@@ -2,10 +2,12 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	core "k8s.io/api/core/v1"
@@ -51,9 +53,10 @@ import (
 //     belongs to the Instance rather than to the Pod, so it survives a stop and keeps its allocated node ports.
 //   - Update the Instance status based on the backing Pod status for better visibility and stability.
 type InstanceReconciler struct {
-	Client    ctrlcli.Client
-	APIReader ctrlcli.Reader
-	diskExec  modelDeploymentDrainExec
+	Client               ctrlcli.Client
+	APIReader            ctrlcli.Reader
+	diskExec             modelDeploymentDrainExec
+	pendingDiskSnapshots sync.Map // ctrlcli.ObjectKey -> pendingDiskSnapshot
 }
 
 var _ ctrlreconcile.Reconciler = (*InstanceReconciler)(nil)
@@ -104,7 +107,13 @@ const (
 	_InstanceAdmissionFailureRetryWindow = 5 * time.Minute
 )
 
-func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, resultErr error) {
+	// A failed reconcile must not carry a candidate over to a later write.
+	defer func() {
+		if resultErr != nil {
+			r.pendingDiskSnapshots.Delete(req.NamespacedName)
+		}
+	}()
 	logger := ctrllog.FromContext(ctx)
 
 	// Fetch.
@@ -115,7 +124,11 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			logger.Error(err, "fetch instance")
 			return ctrl.Result{}, err
 		}
+		r.pendingDiskSnapshots.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
+	}
+	if !inst.Spec.Stop || inst.DeletionTimestamp != nil {
+		r.pendingDiskSnapshots.Delete(req.NamespacedName)
 	}
 
 	// Clean up if the Instance is marked as deleted.
@@ -506,6 +519,14 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			status := workercore.InstanceStatus{
 				Phase:        "NotReady",
 				PhaseMessage: "Cannot attach the original private system disk. Check storage and runtime configuration.",
+			}
+			switch {
+			case errors.Is(err, errDiskQuota):
+				status.PhaseMessage = "System disk quota exceeded. Stop this request and restart after quota becomes available."
+			case errors.Is(err, errDiskForbidden):
+				status.PhaseMessage = "System disk allocation denied. Check storage permissions and the requested capacity."
+			case errors.Is(err, errDiskAllocating):
+				status.PhaseMessage = errDiskAllocating.Error()
 			}
 			if !kubemeta.DeepEqual(&inst.Status, &status) {
 				inst.Status = status
