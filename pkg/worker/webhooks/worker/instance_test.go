@@ -3030,6 +3030,7 @@ func TestInstanceSingleNodePlacement(t *testing.T) {
 			require.NoError(t, w.Default(ctx, inst))
 			old := inst.DeepCopy()
 			old.Spec.Stop, old.Status.Phase = true, workerctrl.InstancePhaseStopped
+			submitted := inst.Spec.Resources.DeepCopy()
 			_, createErr := w.ValidateCreate(ctx, inst)
 			_, startErr := w.ValidateUpdate(ctx, old, inst)
 			for _, err := range []error{createErr, startErr} {
@@ -3040,6 +3041,10 @@ func TestInstanceSingleNodePlacement(t *testing.T) {
 					require.NoError(t, err)
 				}
 			}
+			// A refusal names the shortfall; it never reshapes the ask. Whatever the
+			// verdict, the user-confirmed resources come back byte-for-byte untouched —
+			// no silent downscale of the confirmed request.
+			assert.Equal(t, submitted, inst.Spec.Resources)
 		})
 	}
 }
