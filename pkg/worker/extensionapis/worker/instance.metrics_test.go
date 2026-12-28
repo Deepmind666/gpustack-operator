@@ -1123,3 +1123,78 @@ func TestActivityCounters(t *testing.T) {
 		assert.Equal(t, tc.ioDelta, a.IO.Delta, tc.name)
 	}
 }
+
+func activityFixture(t *testing.T, now time.Time) (*core.Pod, *devicemanager.MonitorSnapshot, *kubeletstats.Summary) {
+	t.Helper()
+	pod := activityPod(t, now)
+	inst := metricsTestInstance()
+	inst.Spec.Resources.Accelerator = ptr.To(resource.MustParse("2"))
+	inst.Spec.Env = []workercore.InstanceEnvVar{{Name: "GPUSTACK_RUN_ID", Value: "current"}}
+	pod.Spec.Containers[0].Env = []core.EnvVar{{Name: "GPUSTACK_RUN_ID", Value: "current"}}
+	s := metricsTestSnapshot()
+	s.Slices = metricsTestSliceSection()
+	s.Slices.Devices = nil
+	for i, v := range []uint32{30, 50} {
+		id := fmt.Sprintf("gpu-uuid-%d", i+1)
+		s.Groups[0].Accelerators[i] = device.AcceleratorMetrics{ID: id, CoresUtilization: v}
+		u := metricsTestSliceUsage(nil, ptr.To(v))
+		u.DeviceID = id
+		s.Slices.Usages = append(s.Slices.Usages, u)
+		s.Slices.Devices = append(s.Slices.Devices, detector.SliceDeviceDiagnostics{
+			Manufacturer: "nvidia", DeviceID: id, SampledAt: now,
+			RowsReturned: 1, RowsAttributed: 1,
+		})
+	}
+	summary := metricsTestSummary()
+	summary.Pods[0].Containers[0].CPU = &kubeletstats.CPUStats{Time: meta.NewTime(now), UsageCoreNanoSeconds: ptr.To[uint64](5)}
+	return pod, s, summary
+}
+
+// serveActivity stands up the device manager fake and the handler the assertions run through.
+func serveActivity(t *testing.T, inst *workercore.Instance, pod *core.Pod, s *devicemanager.MonitorSnapshot,
+	summary *kubeletstats.Summary,
+) *InstanceMetricsHandler {
+	t.Helper()
+	serveSummary(t, summary, nil)
+	dm := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(s))
+	}))
+	t.Cleanup(dm.Close)
+	return newMetricsTestHandlerWith(t, inst, pod, []core.Pod{*dmPodAt(t, dm)})
+}
+
+// servedActivity runs the real OnGet entry and decodes the activity annotation it served.
+func servedActivity(t *testing.T, h *InstanceMetricsHandler) instanceActivity {
+	t.Helper()
+	obj, err := h.OnGet(t.Context(), metricsTestKey(), ctrlcli.GetOptions{})
+	require.NoError(t, err)
+	var a instanceActivity
+	require.NoError(t, json.Unmarshal([]byte(obj.(*worker.InstanceMetrics).Annotations[activityAnnotation]), &a))
+	return a
+}
+
+func TestActivitySharedGrantStaysUnknown(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	pod, s, summary := activityFixture(t, now)
+	setPodAllocations(pod, deviceplugin.PodAllocations{
+		"main": {Devices: workercore.DevicesStatus{Groups: []workercore.DevicesAllocationGroup{{
+			ID: "gpu-group", Manufacturer: "nvidia", Accelerators: []workercore.AcceleratorAllocation{
+				{ID: "gpu-uuid-1", Mode: workercore.DeviceAllocationModeSliced,
+					Allocated: nodefeature.ResourceMaxUnits / 4},
+				{ID: "gpu-uuid-2", Mode: workercore.DeviceAllocationModeExclusive},
+			},
+		}}}},
+	})
+
+	inst := metricsTestInstance()
+	inst.Spec.Resources.Accelerator = ptr.To(resource.MustParse("2"))
+	inst.Spec.Env = []workercore.InstanceEnvVar{{Name: "GPUSTACK_RUN_ID", Value: "current"}}
+	pod.Spec.Containers[0].Env = []core.EnvVar{{Name: "GPUSTACK_RUN_ID", Value: "current"}}
+
+	a := servedActivity(t, serveActivity(t, inst, pod, s, summary))
+	require.Len(t, a.Cards, 1)
+	assert.Equal(t, "gpu-uuid-2", a.Cards[0].ID)
+	assert.Equal(t, "measured", a.Cards[0].State)
+	assert.Equal(t, ptr.To[uint32](50), a.Cards[0].MainCoresPercent)
+	assert.Nil(t, a.MainGPUActive, "a shared grant on one of two expected cards blocks the verdict")
+}
