@@ -51,6 +51,9 @@ func diskFixture(t *testing.T) (*workercore.Instance, *InstanceReconciler, *core
 	cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithStatusSubresource(&workercore.Instance{}).WithObjects(inst, class).WithInterceptorFuncs(ctrlinterceptor.Funcs{
 		Create: func(ctx context.Context, c ctrlcli.WithWatch, obj ctrlcli.Object, opts ...ctrlcli.CreateOption) error {
 			obj.SetUID(types.UID("disk-id"))
+			if obj.GetObjectKind().GroupVersionKind().Kind == "VolumeSnapshot" {
+				obj.SetUID(types.UID("snapshot-" + obj.GetName()))
+			}
 			if strings.HasSuffix(obj.GetName(), "eeeeeeeeeeee4eee8eeeeeeeeeeeeeee") {
 				obj.SetUID("other-claim")
 			}

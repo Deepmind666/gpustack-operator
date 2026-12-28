@@ -53,10 +53,11 @@ import (
 //     belongs to the Instance rather than to the Pod, so it survives a stop and keeps its allocated node ports.
 //   - Update the Instance status based on the backing Pod status for better visibility and stability.
 type InstanceReconciler struct {
-	Client               ctrlcli.Client
-	APIReader            ctrlcli.Reader
-	diskExec             modelDeploymentDrainExec
-	pendingDiskSnapshots sync.Map // ctrlcli.ObjectKey -> pendingDiskSnapshot
+	Client                ctrlcli.Client
+	APIReader             ctrlcli.Reader
+	diskExec              modelDeploymentDrainExec
+	pendingDiskSnapshots  sync.Map // ctrlcli.ObjectKey -> pendingDiskSnapshot
+	pendingDiskRejections sync.Map // ctrlcli.ObjectKey -> diskRejection
 }
 
 var _ ctrlreconcile.Reconciler = (*InstanceReconciler)(nil)
@@ -112,6 +113,9 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 	defer func() {
 		if resultErr != nil {
 			r.pendingDiskSnapshots.Delete(req.NamespacedName)
+			if _, pending := r.pendingDiskRejections.Load(req.NamespacedName); pending && diskAPIDelay(resultErr) > 0 {
+				result, resultErr = ctrl.Result{RequeueAfter: diskAPIDelay(resultErr)}, nil
+			}
 		}
 	}()
 	logger := ctrllog.FromContext(ctx)
@@ -125,7 +129,13 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 			return ctrl.Result{}, err
 		}
 		r.pendingDiskSnapshots.Delete(req.NamespacedName)
+		r.pendingDiskRejections.Delete(req.NamespacedName)
 		return ctrl.Result{}, nil
+	}
+	if rejected, ok := r.pendingDiskRejections.Load(req.NamespacedName); ok {
+		if err = r.recordDiskRejection(ctx, inst, rejected.(diskRejection)); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if !inst.Spec.Stop || inst.DeletionTimestamp != nil {
 		r.pendingDiskSnapshots.Delete(req.NamespacedName)
