@@ -44,8 +44,13 @@ finish writing their data before the user requests a stop.
 
 Stop never provisions storage. If the first claim exceeds quota, stop the request and start
 again once quota is available. A confirmed cancellation without a claim reserves no capacity.
-If a create reply is uncertain, the controller waits for the original claim. Check the API
-server and storage records before intervening. A missing pinned disk blocks recovery.
+An explicit rate limit (HTTP 429) allows a delayed retry or immediate cancellation.
+A missing pinned disk blocks recovery.
+
+An unknown create result blocks stop and final deletion until the claim appears. Check the
+API server and storage records before intervening. New claims temporarily reference the
+Instance UID. The worker removes that reference after pinning the claim UID and before a Pod
+can start. It deletes an enrolled disk only after the Pod exits. Verify PVC update permissions.
 
 A launch cancelled before scheduling may initialize only its original unused claim on retry.
 If the guest image fails to pull after scheduling, the ready helper can confirm the claim is
@@ -69,11 +74,14 @@ Optionally require a CSI checkpoint by setting `GPUSTACK_SYSTEM_DISK_SNAPSHOT_CL
 Use a matching driver and `Delete` policy. Verify snapshot creation, deletion, content reads and
 a test restore. The controller waits for a matching ready snapshot before releasing compute.
 
-While a snapshot is pending the same controller polls its UID. If saving, recording a stop
-or deleting the Pod fails while the writer remains live, the next attempt flushes again and
-takes a fresh snapshot. A controller restart also requires a fresh attempt for a live writer.
-Earlier checkpoints remain until Instance deletion. Allow for this extra storage when planning
-capacity. Recovery is manual.
+The controller polls one pending snapshot. If it cannot verify the bound content, it checks
+that same candidate again, even across controller restarts. Restore access to the content
+and check the volume handle and driver. The Pod stays live while verification is blocked.
+
+After a save error, failed Pod deletion or controller restart, a live writer requires a fresh
+flush and snapshot. The earlier snapshot cannot acknowledge the latest writes. Checkpoints
+remain until Instance deletion. Allow for this extra storage when planning capacity.
+Recovery is manual.
 
 ### Step 2: Edit stopped workspace
 

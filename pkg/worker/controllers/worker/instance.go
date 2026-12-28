@@ -133,15 +133,19 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 
 	// Clean up if the Instance is marked as deleted.
 	if inst.DeletionTimestamp != nil {
-		if systemmeta.Unlock(inst) {
+		if !systemmeta.IsLocked(inst) {
 			logger.V(3).Info("skip deleted instance")
 			return ctrl.Result{}, nil
 		}
 
 		// Ensure the backing Pod and Service are deleted before unlocking and let other controllers or users to clean up the Instance.
 		pod := new(core.Pod)
-		err = r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), pod,
-			ctrlclix.WithoutQuorum)
+		if inst.Annotations[diskPin] != "" || inst.Annotations[diskCreating] != "" {
+			// Check the live writer before releasing its private disk.
+			err = r.APIReader.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), pod)
+		} else {
+			err = r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), pod, ctrlclix.WithoutQuorum)
+		}
 		if err != nil {
 			if !kerrors.IsNotFound(err) {
 				logger.Error(err, "fetch pod")
@@ -187,6 +191,7 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 			if pending {
 				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 			}
+			systemmeta.Unlock(inst)
 			err = r.Client.Update(ctx, inst)
 			if err != nil {
 				logger.Error(err, "unlock instance")
@@ -520,7 +525,10 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 				Phase:        "NotReady",
 				PhaseMessage: "Cannot attach the original private system disk. Check storage and runtime configuration.",
 			}
+			var limited *diskThrottleError
 			switch {
+			case errors.As(err, &limited):
+				status.PhaseMessage = "System disk allocation rate limited. Waiting to retry."
 			case errors.Is(err, errDiskQuota):
 				status.PhaseMessage = "System disk quota exceeded. Stop this request and restart after quota becomes available."
 			case errors.Is(err, errDiskForbidden):
@@ -533,6 +541,9 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (r
 				if writeErr := r.Client.Status().Update(ctx, inst); writeErr != nil {
 					return ctrl.Result{}, writeErr
 				}
+			}
+			if limited != nil {
+				return ctrl.Result{RequeueAfter: limited.delay}, nil
 			}
 			return ctrl.Result{}, err
 		}

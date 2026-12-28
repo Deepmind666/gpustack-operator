@@ -103,6 +103,7 @@ func (r *InstanceReconciler) stopDiskPod(ctx context.Context, inst *workercore.I
 			}
 			inst.Annotations[diskUnallocated] = launch.Origin
 			delete(inst.Annotations, diskRejected)
+			delete(inst.Annotations, diskRetryAt)
 			return false, r.recordDiskStop(ctx, inst, launch, "")
 		}
 		if claimErr != nil {
@@ -400,41 +401,28 @@ func (r *InstanceReconciler) saveDisk(
 	if os.Getenv(snapshotClass) == "" {
 		return nil
 	}
-	snap := snapshotResource("VolumeSnapshot")
-	class := os.Getenv(snapshotClass)
-	key := ctrlcli.ObjectKey{Namespace: inst.Namespace, Name: attempt.name}
-	if attempt.uid == "" {
-		// The first attempt keeps the original name for operators. Never
-		// adopt an existing snapshot based only on its name or labels.
-		key.Name = "gs-save-" + l.Run
-		if err := r.APIReader.Get(ctx, key, snap); err == nil {
-			key.Name = "gs-save-" + string(uuid.NewUUID())
-			snap = snapshotResource("VolumeSnapshot")
-		} else if !kerrors.IsNotFound(err) {
-			return err
-		}
-		snap.SetNamespace(key.Namespace)
-		snap.SetName(key.Name)
-		snap.SetOwnerReferences([]meta.OwnerReference{*meta.NewControllerRef(inst, workercore.SchemeGroupVersionKind("Instance"))})
-		snap.SetAnnotations(map[string]string{snapshotRun: l.Run, snapshotPod: string(pod.UID), diskPin: l.ClaimUID, diskOrigin: l.Origin})
-		snap.Object["spec"] = map[string]any{"volumeSnapshotClassName": class, "source": map[string]any{"persistentVolumeClaimName": pvc.Name}}
-		if err := r.Client.Create(ctx, snap); err != nil {
-			return err
-		}
-		if snap.GetUID() == "" {
-			return errors.New("missing system snapshot UID")
-		}
-		r.pendingDiskSnapshots.Store(ctrlcli.ObjectKeyFromObject(inst), pendingDiskSnapshot{name: key.Name, uid: snap.GetUID()})
-		return errSavePending
+	// Remember one candidate per run across retries and controller restarts.
+	// A name identifies a snapshot to inspect, never permission to accept it.
+	id := inst.Annotations[diskNextSnapshot]
+	if id == "" {
+		id = l.Run
 	}
+	key := ctrlcli.ObjectKey{Namespace: inst.Namespace, Name: "gs-save-" + id}
+	snap := snapshotResource("VolumeSnapshot")
 	if err := r.APIReader.Get(ctx, key, snap); err != nil {
+		if kerrors.IsNotFound(err) && attempt.uid == "" {
+			return r.createDiskSnapshot(ctx, inst, pod, pvc, l, key.Name)
+		}
 		return err
 	}
+	if attempt.uid != "" && (key.Name != attempt.name || snap.GetUID() != attempt.uid) {
+		return errors.New("pending snapshot changed")
+	}
 	a := snap.GetAnnotations()
-	if !meta.IsControlledBy(snap, inst) || snap.GetUID() != attempt.uid || a[snapshotRun] != l.Run || a[diskOrigin] != l.Origin ||
+	if !meta.IsControlledBy(snap, inst) || snap.GetUID() == "" || a[snapshotRun] != l.Run || a[diskOrigin] != l.Origin ||
 		a[snapshotPod] != string(pod.UID) ||
 		a[diskPin] != l.ClaimUID || snapshotField(snap, "spec", "source", "persistentVolumeClaimName") != pvc.Name ||
-		snapshotField(snap, "spec", "volumeSnapshotClassName") != class || snap.GetDeletionTimestamp() != nil {
+		snapshotField(snap, "spec", "volumeSnapshotClassName") != os.Getenv(snapshotClass) || snap.GetDeletionTimestamp() != nil {
 		return errors.New("unexpected system disk snapshot")
 	}
 	ready, _, _ := unstructured.NestedBool(snap.Object, "status", "readyToUse")
@@ -450,10 +438,50 @@ func (r *InstanceReconciler) saveDisk(
 		return errors.New("snapshot failed or timed out")
 	}
 	if !ready {
-		r.pendingDiskSnapshots.Store(ctrlcli.ObjectKeyFromObject(inst), attempt)
+		if attempt.uid != "" {
+			r.pendingDiskSnapshots.Store(ctrlcli.ObjectKeyFromObject(inst), attempt)
+		}
 		return errSavePending
 	}
-	return r.verifySnapshot(ctx, snap, pv)
+	if err := r.verifySnapshot(ctx, snap, pv); err != nil {
+		return err
+	}
+	if attempt.uid != "" {
+		return nil
+	}
+
+	// Verification recovered, but the writer could have changed since the
+	// previous attempt. Reserve a fresh name before issuing another Create.
+	id = string(uuid.NewUUID())
+	next := inst.DeepCopy()
+	next.Annotations[diskNextSnapshot] = id
+	if err := r.Client.Update(ctx, next); err != nil {
+		return err
+	}
+	*inst = *next
+	return r.createDiskSnapshot(ctx, inst, pod, pvc, l, "gs-save-"+id)
+}
+
+func (r *InstanceReconciler) createDiskSnapshot(ctx context.Context, inst *workercore.Instance, pod *core.Pod,
+	pvc *core.PersistentVolumeClaim, l *systemdisk.Launch, name string,
+) error {
+	snap := snapshotResource("VolumeSnapshot")
+	snap.SetNamespace(inst.Namespace)
+	snap.SetName(name)
+	snap.SetOwnerReferences([]meta.OwnerReference{*meta.NewControllerRef(inst, workercore.SchemeGroupVersionKind("Instance"))})
+	snap.SetAnnotations(map[string]string{snapshotRun: l.Run, snapshotPod: string(pod.UID), diskPin: l.ClaimUID, diskOrigin: l.Origin})
+	snap.Object["spec"] = map[string]any{
+		"volumeSnapshotClassName": os.Getenv(snapshotClass),
+		"source":                  map[string]any{"persistentVolumeClaimName": pvc.Name},
+	}
+	if err := r.Client.Create(ctx, snap); err != nil {
+		return err
+	}
+	if snap.GetUID() == "" {
+		return errors.New("missing system snapshot UID")
+	}
+	r.pendingDiskSnapshots.Store(ctrlcli.ObjectKeyFromObject(inst), pendingDiskSnapshot{name: name, uid: snap.GetUID()})
+	return errSavePending
 }
 
 func (r *InstanceReconciler) verifySnapshot(ctx context.Context, snap *unstructured.Unstructured, pv *core.PersistentVolume) error {

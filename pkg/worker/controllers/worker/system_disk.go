@@ -8,12 +8,14 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	core "k8s.io/api/core/v1"
 	storage "k8s.io/api/storage/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/util/retry"
@@ -29,6 +31,8 @@ const (
 	originEnv       = "GPUSTACK_SYSTEM_DISK_ORIGIN"
 	diskPin         = "gpustack.ai/system-disk-uid"
 	diskCreating    = "gpustack.ai/creating-disk"
+	diskAttempt     = "gpustack.ai/disk-allocation-id"
+	diskRetryAt     = "gpustack.ai/disk-retry-at"
 	diskRejected    = "gpustack.ai/rejected-disk"
 	diskUnallocated = "gpustack.ai/unallocated-disk"
 	diskOwner       = "gpustack.ai/system-disk-owner"
@@ -142,7 +146,23 @@ func ImmutableSystemDisk(old, updated *workercore.Instance) *field.Error {
 }
 
 func matchesDisk(pvc *core.PersistentVolumeClaim, inst *workercore.Instance, launch *systemdisk.Launch) bool {
+	// Before pinning, only the exact outstanding request can be adopted.
+	// Earlier workers persisted the run and owner annotations without a nonce.
+	if len(pvc.OwnerReferences) > 0 {
+		owner := meta.GetControllerOf(pvc)
+		if len(pvc.OwnerReferences) != 1 || owner == nil || owner.UID != inst.UID ||
+			owner.Name != inst.Name || owner.Kind != "Instance" || owner.APIVersion != workercore.GroupVersion.String() {
+			return false
+		}
+	}
 	pin := inst.Annotations[diskPin]
+	if pin == "" {
+		attempt := inst.Annotations[diskAttempt]
+		if inst.Annotations[diskCreating] != launch.Run || attempt != pvc.Annotations[diskAttempt] ||
+			(attempt != "" && len(pvc.OwnerReferences) == 0) {
+			return false
+		}
+	}
 	return pvc.UID != "" && inst.UID != "" && pvc.Name == SystemDiskClaimPrefix+launch.Environment &&
 		pvc.Namespace == inst.Namespace && pvc.Annotations[diskOwner] == string(inst.UID) &&
 		pvc.Annotations[diskOrigin] == launch.Origin && (pin == "" || pin == string(pvc.UID))
@@ -154,6 +174,10 @@ var (
 	errDiskQuota       = errors.New("system disk quota exceeded")
 	errDiskForbidden   = errors.New("system disk allocation denied")
 )
+
+type diskThrottleError struct{ delay time.Duration }
+
+func (*diskThrottleError) Error() string { return "system disk allocation rate limited" }
 
 // A new run may allocate for the first time only after cancellation of a
 // verified unallocated launch. A pinned claim can never regain this grant.
@@ -171,13 +195,22 @@ func (r *InstanceReconciler) rejectDiskAllocation(ctx context.Context, inst *wor
 		if err := r.APIReader.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), current); err != nil {
 			return err
 		}
-		if current.UID != inst.UID || current.Annotations[diskCreating] != run || current.Annotations[diskPin] != "" {
+		launch, err := diskIdentity(current)
+		if err != nil || launch == nil || launch.Run != run || current.UID != inst.UID ||
+			current.Annotations[diskCreating] != run || current.Annotations[diskPin] != "" ||
+			current.Annotations[diskAttempt] != inst.Annotations[diskAttempt] {
 			return errors.New("system disk allocation changed")
 		}
 		delete(current.Annotations, diskCreating)
-		current.Annotations[diskRejected] = "forbidden"
-		if errors.Is(reason, errDiskQuota) {
+		delete(current.Annotations, diskAttempt)
+		var limited *diskThrottleError
+		switch {
+		case errors.As(reason, &limited):
+			current.Annotations[diskRetryAt] = time.Now().Add(limited.delay).UTC().Format(time.RFC3339Nano)
+		case errors.Is(reason, errDiskQuota):
 			current.Annotations[diskRejected] = "quota"
+		default:
+			current.Annotations[diskRejected] = "forbidden"
 		}
 		if err := r.Client.Update(ctx, current); err != nil {
 			return err
@@ -210,6 +243,17 @@ func (r *InstanceReconciler) resolveDiskClaim(ctx context.Context,
 		if !allocate {
 			return nil, errDiskUnallocated
 		}
+		// Events and controller restarts may run before RequeueAfter expires.
+		// Stop and deletion stay independent of this delay.
+		if deadline := inst.Annotations[diskRetryAt]; deadline != "" {
+			at, parseErr := time.Parse(time.RFC3339Nano, deadline)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			if wait := time.Until(at); wait > 0 {
+				return nil, &diskThrottleError{delay: wait}
+			}
+		}
 		switch inst.Annotations[diskRejected] {
 		case "quota":
 			return nil, errDiskQuota
@@ -227,9 +271,15 @@ func (r *InstanceReconciler) resolveDiskClaim(ctx context.Context,
 		if parseErr != nil || req.Sign() <= 0 {
 			return nil, errors.New("invalid system storage request")
 		}
+		// Provide garbage collection for a late reply even if the Instance
+		// disappears. Never let GC own a disk that a Pod can already write.
+		owner := meta.NewControllerRef(inst, workercore.SchemeGroupVersionKind("Instance"))
+		owner.BlockOwnerDeletion = ptr.To(false)
+		attempt := string(uuid.NewUUID())
 		pvc.ObjectMeta = meta.ObjectMeta{
 			Name: key.Name, Namespace: key.Namespace,
-			Annotations: map[string]string{diskOwner: string(inst.UID), diskOrigin: launch.Origin},
+			OwnerReferences: []meta.OwnerReference{*owner},
+			Annotations:     map[string]string{diskOwner: string(inst.UID), diskOrigin: launch.Origin, diskAttempt: attempt},
 		}
 		pvc.Spec = core.PersistentVolumeClaimSpec{
 			StorageClassName: ptr.To(class), AccessModes: []core.PersistentVolumeAccessMode{core.ReadWriteOncePod},
@@ -242,11 +292,21 @@ func (r *InstanceReconciler) resolveDiskClaim(ctx context.Context,
 		if inst.Annotations == nil {
 			inst.Annotations = map[string]string{}
 		}
+		delete(inst.Annotations, diskRetryAt)
 		inst.Annotations[diskCreating] = launch.Run
+		inst.Annotations[diskAttempt] = attempt
 		if err = r.Client.Update(ctx, inst); err != nil {
 			return nil, err
 		}
 		if err = r.Client.Create(ctx, pvc); err != nil {
+			if kerrors.IsTooManyRequests(err) {
+				seconds, _ := kerrors.SuggestsClientDelay(err)
+				limited := &diskThrottleError{delay: time.Duration(max(1, seconds)) * time.Second}
+				if clearErr := r.rejectDiskAllocation(ctx, inst, launch.Run, limited); clearErr != nil {
+					return nil, clearErr
+				}
+				return nil, limited
+			}
 			if kerrors.IsForbidden(err) || kerrors.IsInvalid(err) {
 				reason := errDiskForbidden
 				if strings.Contains(strings.ToLower(err.Error()), "quota") {
@@ -276,11 +336,21 @@ func (r *InstanceReconciler) resolveDiskClaim(ctx context.Context,
 			inst.Annotations[diskUnused] = string(pvc.UID) + ":unused"
 		}
 		delete(inst.Annotations, diskCreating)
+		delete(inst.Annotations, diskAttempt)
 		delete(inst.Annotations, diskRejected)
 		delete(inst.Annotations, diskUnallocated)
 		inst.Annotations[diskPin] = string(pvc.UID)
 		inst.Annotations[diskUnstarted] = launch.Run
 		if err = r.Client.Update(ctx, inst); err != nil {
+			return nil, err
+		}
+	}
+	// Persist the claim UID before retiring the temporary owner. A conflict
+	// leaves the launch blocked until both operations have been confirmed.
+	if len(pvc.OwnerReferences) > 0 {
+		pvc.OwnerReferences = nil
+		delete(pvc.Annotations, diskAttempt)
+		if err = r.Client.Update(ctx, pvc); err != nil {
 			return nil, err
 		}
 	}
@@ -439,14 +509,27 @@ func (r *InstanceReconciler) deleteSystemDisk(ctx context.Context, inst *workerc
 	pvc := new(core.PersistentVolumeClaim)
 	key := ctrlcli.ObjectKey{Namespace: inst.Namespace, Name: SystemDiskClaimPrefix + launch.Environment}
 	if err = r.APIReader.Get(ctx, key, pvc); err != nil {
+		if kerrors.IsNotFound(err) && inst.Annotations[diskCreating] != "" {
+			// A timed out request can still commit. Retain the finalizer.
+			return true, nil
+		}
 		return false, ctrlcli.IgnoreNotFound(err)
 	}
 	if !matchesDisk(pvc, inst, launch) {
 		return false, errors.New("refusing to remove foreign system disk")
 	}
+	if inst.Annotations[diskPin] == "" {
+		// Record which UID arrived before requesting deletion. A conflicting
+		// update leaves the finalizer and outstanding request in place.
+		inst.Annotations[diskPin] = string(pvc.UID)
+		delete(inst.Annotations, diskCreating)
+		delete(inst.Annotations, diskAttempt)
+		return true, r.Client.Update(ctx, inst)
+	}
 	if pvc.DeletionTimestamp == nil {
-		if err = r.Client.Delete(ctx, pvc, ctrlcli.Preconditions{UID: &pvc.UID}); err != nil {
-			return false, ctrlcli.IgnoreNotFound(err)
+		preconditions := ctrlcli.Preconditions{UID: &pvc.UID, ResourceVersion: &pvc.ResourceVersion}
+		if err = r.Client.Delete(ctx, pvc, preconditions); err != nil {
+			return true, ctrlcli.IgnoreNotFound(err)
 		}
 	}
 	return true, nil
