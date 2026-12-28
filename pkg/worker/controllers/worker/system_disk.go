@@ -190,7 +190,13 @@ func firstDiskAllocation(inst *workercore.Instance, l *systemdisk.Launch) bool {
 // Persist an explicit rejection even when the user's stop raced with Create.
 // Timeouts and uncertain replies keep the intent until a live read finds the claim.
 func (r *InstanceReconciler) rejectDiskAllocation(ctx context.Context, inst *workercore.Instance, run string, reason error) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	// Retry only the result write, never the PVC create. Each attempt must
+	// verify the live allocation again before clearing its in-flight marker.
+	retryable := func(err error) bool {
+		return ctx.Err() == nil && (kerrors.IsConflict(err) || kerrors.IsTooManyRequests(err) ||
+			kerrors.IsServiceUnavailable(err) || kerrors.IsServerTimeout(err) || kerrors.IsTimeout(err))
+	}
+	return retry.OnError(retry.DefaultBackoff, retryable, func() error {
 		current := new(workercore.Instance)
 		if err := r.APIReader.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), current); err != nil {
 			return err
