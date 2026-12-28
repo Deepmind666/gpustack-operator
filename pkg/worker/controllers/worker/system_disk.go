@@ -1,0 +1,249 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+
+	core "k8s.io/api/core/v1"
+	storage "k8s.io/api/storage/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/utils/ptr"
+	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
+
+	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/utils/ctrlclix"
+	"gpustack.ai/gpustack/pkg/worker/systemdisk"
+)
+
+const (
+	originEnv   = "GPUSTACK_SYSTEM_DISK_ORIGIN"
+	diskPin     = "gpustack.ai/system-disk-uid"
+	diskOwner   = "gpustack.ai/system-disk-owner"
+	diskOrigin  = "gpustack.ai/system-disk-origin"
+	diskStorage = "GPUSTACK_SYSTEM_DISK_STORAGE_CLASS"
+	diskRequest = "GPUSTACK_SYSTEM_DISK_REQUEST"
+	diskRuntime = "GPUSTACK_SYSTEM_DISK_RUNTIME"
+	diskGPU     = "GPUSTACK_SYSTEM_DISK_ACCELERATOR_RUNTIME"
+	diskVolume  = "private-system-disk"
+)
+
+func diskIdentity(inst *workercore.Instance) (*systemdisk.Launch, error) {
+	values := map[string]string{}
+	duplicate := false
+	for _, e := range inst.Spec.Env {
+		if e.Name == originEnv || e.Name == "GPUSTACK_ENVIRONMENT_ID" || e.Name == "GPUSTACK_RUN_ID" {
+			_, seen := values[e.Name]
+			duplicate = duplicate || seen
+			values[e.Name] = e.Value
+		}
+	}
+	origin, ok := values[originEnv]
+	if !ok && inst.Annotations[diskPin] == "" {
+		return nil, nil
+	}
+	_, base, pinned := strings.Cut(inst.Spec.Image, "@")
+	if !ok || !pinned || duplicate || !studentNamespace.MatchString(inst.Namespace) {
+		return nil, errors.New("invalid private system disk identity")
+	}
+	launch := &systemdisk.Launch{
+		Disk: systemdisk.Disk{
+			Owner:       inst.Namespace,
+			Environment: values["GPUSTACK_ENVIRONMENT_ID"], Origin: origin, Base: base, ClaimUID: "pending",
+		},
+		Run: values["GPUSTACK_RUN_ID"],
+	}
+	if err := launch.Validate(); err != nil {
+		return nil, err
+	}
+	return launch, nil
+}
+
+// ValidateSystemDisk runs both at admission and at Pod creation. The Server
+// supplies the three IDs. Workload instructions cannot choose the CSI mount.
+func ValidateSystemDisk(inst *workercore.Instance) *field.Error {
+	fail := func(message string) *field.Error { return field.Forbidden(field.NewPath("spec"), message) }
+	launch, err := diskIdentity(inst)
+	if err != nil {
+		return fail(err.Error())
+	}
+	if launch == nil {
+		return nil
+	}
+	spec := inst.Spec
+	mode := instanceSSHModeFor(&spec)
+	if spec.Privileged || len(spec.AdditionalVolumes) > 0 || spec.VolumeMount != "/workspace" ||
+		spec.Volume.Persistent == nil || spec.Volume.Ephemeral != nil || (mode != sshDisabled && mode != sshContainer) {
+		return fail("private disk requires a single personal workspace and a supported unprivileged runtime")
+	}
+	if denied := validateInstanceSSHImages(spec.Image); denied != nil {
+		return denied
+	}
+	if os.Getenv("GPUSTACK_STUDENT_ROOT_NAMESPACES") != "all-personal" {
+		return fail("personal namespace policy required")
+	}
+	runtimeName := os.Getenv(diskRuntime)
+	if spec.Resources != nil && spec.Resources.Accelerator != nil && spec.Resources.Accelerator.Sign() > 0 {
+		runtimeName = os.Getenv(diskGPU)
+	}
+	request, err := resource.ParseQuantity(os.Getenv(diskRequest))
+	if err != nil || request.Sign() <= 0 || len(validation.IsDNS1123Subdomain(os.Getenv(diskStorage))) > 0 ||
+		len(validation.IsDNS1123Subdomain(runtimeName)) > 0 {
+		return fail("private disk storage or runtime not configured")
+	}
+	return nil
+}
+
+// ImmutableSystemDisk prevents reparenting or silently disabling an attached
+// environment. Resource requests and the per-start run ID may change.
+func ImmutableSystemDisk(old, updated *workercore.Instance) *field.Error {
+	a, ea := diskIdentity(old)
+	b, eb := diskIdentity(updated)
+	if ea != nil || eb != nil || (a == nil) != (b == nil) || (a != nil && b != nil && a.Disk != b.Disk) ||
+		(old.Annotations[diskPin] != "" && old.Annotations[diskPin] != updated.Annotations[diskPin]) {
+		return field.Forbidden(field.NewPath("spec"), "cannot replace a private system disk")
+	}
+	return nil
+}
+
+func matchesDisk(pvc *core.PersistentVolumeClaim, inst *workercore.Instance, launch *systemdisk.Launch) bool {
+	pin := inst.Annotations[diskPin]
+	return pvc.UID != "" && inst.UID != "" && pvc.Name == SystemDiskClaimPrefix+launch.Environment &&
+		pvc.Namespace == inst.Namespace && pvc.Annotations[diskOwner] == string(inst.UID) &&
+		pvc.Annotations[diskOrigin] == launch.Origin && (pin == "" || pin == string(pvc.UID))
+}
+
+func (r *InstanceReconciler) diskClaim(ctx context.Context,
+	inst *workercore.Instance, launch *systemdisk.Launch,
+) (*core.PersistentVolumeClaim, error) {
+	key := ctrlcli.ObjectKey{Namespace: inst.Namespace, Name: SystemDiskClaimPrefix + launch.Environment}
+	pvc := new(core.PersistentVolumeClaim)
+	class := os.Getenv(diskStorage)
+	err := r.APIReader.Get(ctx, key, pvc)
+	if kerrors.IsNotFound(err) {
+		if launch.Run != launch.Origin || inst.Annotations[diskPin] != "" || inst.UID == "" {
+			return nil, errors.New("original system disk not found")
+		}
+		sc := new(storage.StorageClass)
+		if err = r.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: class}, sc); err != nil {
+			return nil, err
+		}
+		if ptr.Deref(sc.ReclaimPolicy, core.PersistentVolumeReclaimDelete) != core.PersistentVolumeReclaimDelete {
+			return nil, errors.New("system disks require a delete reclaim policy")
+		}
+		req, parseErr := resource.ParseQuantity(os.Getenv(diskRequest))
+		if parseErr != nil || req.Sign() <= 0 {
+			return nil, errors.New("invalid system storage request")
+		}
+		pvc.ObjectMeta = meta.ObjectMeta{
+			Name: key.Name, Namespace: key.Namespace,
+			Annotations: map[string]string{diskOwner: string(inst.UID), diskOrigin: launch.Origin},
+		}
+		pvc.Spec = core.PersistentVolumeClaimSpec{
+			StorageClassName: ptr.To(class), AccessModes: []core.PersistentVolumeAccessMode{core.ReadWriteOncePod},
+			VolumeMode: ptr.To(core.PersistentVolumeFilesystem),
+			Resources:  core.VolumeResourceRequirements{Requests: core.ResourceList{core.ResourceStorage: req}},
+		}
+		if err = r.Client.Create(ctx, pvc); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, err
+	}
+	if !matchesDisk(pvc, inst, launch) || pvc.DeletionTimestamp != nil || pvc.Status.Phase == core.ClaimLost ||
+		ptr.Deref(pvc.Spec.StorageClassName, "") != class ||
+		ptr.Deref(pvc.Spec.VolumeMode, core.PersistentVolumeFilesystem) != core.PersistentVolumeFilesystem ||
+		!slices.Equal(pvc.Spec.AccessModes, []core.PersistentVolumeAccessMode{core.ReadWriteOncePod}) {
+		return nil, errors.New("system disk ownership or storage changed")
+	}
+	if inst.Annotations[diskPin] == "" {
+		if inst.Annotations == nil {
+			inst.Annotations = map[string]string{}
+		}
+		inst.Annotations[diskPin] = string(pvc.UID)
+		if err = r.Client.Update(ctx, inst); err != nil {
+			return nil, err
+		}
+	}
+	return pvc, nil
+}
+
+func (r *InstanceReconciler) attachSystemDisk(ctx context.Context, inst *workercore.Instance, pod *core.Pod, accelerated bool) error {
+	for i := range pod.Spec.Volumes {
+		claim := pod.Spec.Volumes[i].PersistentVolumeClaim
+		if claim != nil && strings.HasPrefix(claim.ClaimName, SystemDiskClaimPrefix) {
+			return errors.New("reserved private system disk claim")
+		}
+	}
+	launch, err := diskIdentity(inst)
+	if err != nil || launch == nil {
+		return err
+	}
+	runtimeName := os.Getenv(diskRuntime)
+	if accelerated {
+		runtimeName = os.Getenv(diskGPU)
+	}
+	if runtimeName == "" || len(pod.Spec.Containers) != 1 || pod.Spec.Containers[0].Name != "main" || pod.Spec.Containers[0].Image != inst.Spec.Image {
+		return errors.New("incompatible private disk runtime")
+	}
+	pvc, err := r.diskClaim(ctx, inst, launch)
+	if err != nil {
+		return fmt.Errorf("prepare private disk: %w", err)
+	}
+	launch.ClaimUID = string(pvc.UID)
+	descriptor, err := json.Marshal(launch)
+	if err != nil {
+		return err
+	}
+	pod.Spec.RuntimeClassName = ptr.To(runtimeName)
+	pod.Spec.Volumes = append(pod.Spec.Volumes, core.Volume{Name: diskVolume, VolumeSource: core.VolumeSource{
+		PersistentVolumeClaim: &core.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name},
+	}})
+	main := &pod.Spec.Containers[0]
+	main.VolumeMounts = append(main.VolumeMounts, core.VolumeMount{Name: diskVolume, MountPath: systemdisk.Mount})
+	main.Env = append(main.Env, core.EnvVar{Name: systemdisk.Descriptor, Value: string(descriptor)})
+	return nil
+}
+
+// Allow kubelet to stop the main process and detach its writable filesystem.
+// A forced deletion could admit a new writer before the old Pod is gone.
+func (r *InstanceReconciler) deleteBackingPod(ctx context.Context, inst *workercore.Instance, pod *core.Pod) error {
+	if inst.Annotations[diskPin] != "" {
+		return r.Client.Delete(ctx, pod, ctrlcli.Preconditions{UID: &pod.UID})
+	}
+	return r.Client.Delete(ctx, pod, ctrlclix.Terminated)
+}
+
+// Only the Instance deletion path calls this, after Pod removal. A stop,
+// configuration change or missing claim must never delete another disk.
+func (r *InstanceReconciler) deleteSystemDisk(ctx context.Context, inst *workercore.Instance) (bool, error) {
+	if inst.DeletionTimestamp == nil {
+		return false, errors.New("a stop must retain the system disk")
+	}
+	launch, err := diskIdentity(inst)
+	if err != nil || launch == nil {
+		return false, err
+	}
+	pvc := new(core.PersistentVolumeClaim)
+	key := ctrlcli.ObjectKey{Namespace: inst.Namespace, Name: SystemDiskClaimPrefix + launch.Environment}
+	if err = r.APIReader.Get(ctx, key, pvc); err != nil {
+		return false, ctrlcli.IgnoreNotFound(err)
+	}
+	if !matchesDisk(pvc, inst, launch) {
+		return false, errors.New("refusing to remove foreign system disk")
+	}
+	if pvc.DeletionTimestamp == nil {
+		if err = r.Client.Delete(ctx, pvc, ctrlcli.Preconditions{UID: &pvc.UID}); err != nil {
+			return false, ctrlcli.IgnoreNotFound(err)
+		}
+	}
+	return true, nil
+}

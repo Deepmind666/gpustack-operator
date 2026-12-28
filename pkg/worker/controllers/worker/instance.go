@@ -165,6 +165,13 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 
 		if pod == nil && svc == nil {
+			pending, diskErr := r.deleteSystemDisk(ctx, inst)
+			if diskErr != nil {
+				return ctrl.Result{}, diskErr
+			}
+			if pending {
+				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+			}
 			err = r.Client.Update(ctx, inst)
 			if err != nil {
 				logger.Error(err, "unlock instance")
@@ -186,8 +193,7 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 
 		if pod != nil && pod.DeletionTimestamp == nil {
-			err = r.Client.Delete(ctx, pod,
-				ctrlclix.Terminated)
+			err = r.deleteBackingPod(ctx, inst, pod)
 			if err != nil {
 				if !kerrors.IsNotFound(err) {
 					logger.Error(err, "delete pod")
@@ -291,8 +297,7 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 		// Pod still exists, delete it.
 		if pod.DeletionTimestamp == nil {
-			err = r.Client.Delete(ctx, pod,
-				ctrlclix.Terminated)
+			err = r.deleteBackingPod(ctx, inst, pod)
 			if err != nil {
 				if !kerrors.IsNotFound(err) {
 					logger.Error(err, "delete pod")
@@ -381,8 +386,7 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		pod.Status.Phase == core.PodFailed && pod.Status.Reason == _PodReasonUnexpectedAdmissionError {
 		gap := max(pod.CreationTimestamp.Sub(inst.CreationTimestamp.Time), 0)
 		if gap < _InstanceAdmissionFailureRetryWindow {
-			err = r.Client.Delete(ctx, pod,
-				ctrlclix.Terminated)
+			err = r.deleteBackingPod(ctx, inst, pod)
 			if err != nil && !kerrors.IsNotFound(err) {
 				logger.Error(err, "delete admission-rejected pod")
 				return ctrl.Result{}, err
@@ -400,7 +404,11 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if pod == nil {
 		// Recheck before every launch, including previously admitted objects and restarts
 		// after an administrator revoked a grant. Stops and deletion always remain available.
-		if denied := ValidateStudentRoot(inst); denied != nil {
+		denied := ValidateStudentRoot(inst)
+		if denied == nil {
+			denied = ValidateSystemDisk(inst)
+		}
+		if denied != nil {
 			status := workercore.InstanceStatus{Phase: "NotReady", PhaseMessage: denied.Error()}
 			if !kubemeta.DeepEqual(&inst.Status, &status) {
 				inst.Status = status
@@ -483,6 +491,19 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		pod = r.convertPodFromInstance(ctx, inst, instType, models)
 		for _, required := range claimAffinities {
 			injectModelArtifactAffinity(pod, required)
+		}
+		if err = r.attachSystemDisk(ctx, inst, pod, instType.Spec.Acceleratable); err != nil {
+			status := workercore.InstanceStatus{
+				Phase:        "NotReady",
+				PhaseMessage: "Cannot attach the original private system disk. Check storage and runtime configuration.",
+			}
+			if !kubemeta.DeepEqual(&inst.Status, &status) {
+				inst.Status = status
+				if writeErr := r.Client.Status().Update(ctx, inst); writeErr != nil {
+					return ctrl.Result{}, writeErr
+				}
+			}
+			return ctrl.Result{}, err
 		}
 		err = r.Client.Create(ctx, pod)
 		if err != nil {
