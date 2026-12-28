@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -25,6 +26,45 @@ var runtimeBinary = "/usr/bin/runc"
 
 type object = map[string]json.RawMessage
 
+type diskMounts struct {
+	disk, control string
+	kept          []json.RawMessage
+}
+
+// The private layer and the per-Pod cancellation marker never reach the guest.
+// A legacy handler also refuses this layout because its exact mount is absent.
+func splitMounts(mounts []json.RawMessage) (diskMounts, error) {
+	var out diskMounts
+	for _, item := range mounts {
+		var m struct {
+			Destination, Source, Type string
+			Options                   []string
+		}
+		if err := json.Unmarshal(item, &m); err != nil {
+			return diskMounts{}, err
+		}
+		var target *string
+		switch m.Destination {
+		case systemdisk.Mount:
+			target = &out.disk
+		case systemdisk.Control:
+			target = &out.control
+		default:
+			if m.Destination == systemdisk.Transport || strings.HasPrefix(m.Destination, systemdisk.Transport+"/") {
+				return diskMounts{}, errors.New("unsupported private disk transport")
+			}
+			out.kept = append(out.kept, item)
+			continue
+		}
+		if *target != "" || m.Type != "bind" || !filepath.IsAbs(m.Source) || filepath.Clean(m.Source) != m.Source ||
+			slices.Contains(m.Options, "ro") != (m.Destination == systemdisk.Control) {
+			return diskMounts{}, errors.New("invalid private disk mount")
+		}
+		*target = m.Source
+	}
+	return out, nil
+}
+
 func rewrite(bundle string) error {
 	config := filepath.Join(bundle, "config.json")
 	raw, err := os.ReadFile(config)
@@ -37,30 +77,11 @@ func rewrite(bundle string) error {
 	if json.Unmarshal(raw, &spec) != nil || json.Unmarshal(spec["process"], &process) != nil || json.Unmarshal(spec["mounts"], &mounts) != nil {
 		return errors.New("invalid OCI config")
 	}
-	disk := ""
-	kept := make([]json.RawMessage, 0, len(mounts))
-	for _, item := range mounts {
-		var m struct {
-			Destination, Source, Type string
-			Options                   []string
-		}
-		if err = json.Unmarshal(item, &m); err != nil {
-			return err
-		}
-		if m.Destination != systemdisk.Mount {
-			kept = append(kept, item)
-			continue
-		}
-		if disk != "" || m.Type != "bind" || !filepath.IsAbs(m.Source) || filepath.Clean(m.Source) != m.Source {
-			return errors.New("invalid system disk mount")
-		}
-		for _, opt := range m.Options {
-			if opt == "ro" {
-				return errors.New("system disk is read only")
-			}
-		}
-		disk = m.Source
+	transport, err := splitMounts(mounts)
+	if err != nil {
+		return err
 	}
+	disk, control := transport.disk, transport.control
 	var launch systemdisk.Launch
 	found := false
 	env := make([]string, 0, len(process.Env))
@@ -75,7 +96,7 @@ func rewrite(bundle string) error {
 		}
 	}
 	// The sandbox and SSH installer run through the same runtime handler.
-	if !found && disk == "" {
+	if !found && disk == "" && control == "" {
 		var annotations map[string]string
 		if json.Unmarshal(spec["annotations"], &annotations) == nil &&
 			(annotations["io.kubernetes.cri.container-type"] == "sandbox" || annotations["io.kubernetes.cri.container-name"] == "instance-ssh-runtime" ||
@@ -84,8 +105,8 @@ func rewrite(bundle string) error {
 		}
 		return errors.New("missing system disk configuration")
 	}
-	if !found || disk == "" {
-		return errors.New("both private disk and descriptor are required")
+	if !found || disk == "" || control == "" || disk == control {
+		return errors.New("private disk, control and descriptor are required")
 	}
 	if err = systemdisk.CheckFilesystem(disk, testVolumes == "yes"); err != nil {
 		return err
@@ -100,11 +121,11 @@ func rewrite(bundle string) error {
 	if !filepath.IsAbs(root.Path) {
 		root.Path = filepath.Join(bundle, root.Path)
 	}
-	upper, err := systemdisk.Prepare(disk, launch)
+	upper, err := systemdisk.Prepare(disk, control, launch)
 	if err != nil {
 		return err
 	}
-	spec["mounts"], err = json.Marshal(kept)
+	spec["mounts"], err = json.Marshal(transport.kept)
 	if err != nil {
 		return err
 	}

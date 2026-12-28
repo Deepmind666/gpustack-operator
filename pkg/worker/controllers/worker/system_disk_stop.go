@@ -12,6 +12,7 @@ import (
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -22,12 +23,17 @@ import (
 )
 
 const (
-	pendingGuard = "gpustack.ai/confirm-unscheduled"
-	snapshotPod  = "gpustack.ai/saved-pod"
-	snapshotRun  = "gpustack.ai/saved-run"
+	pendingGuard     = "gpustack.ai/confirm-unscheduled"
+	snapshotPod      = "gpustack.ai/saved-pod"
+	snapshotRun      = "gpustack.ai/saved-run"
+	diskNextSnapshot = "gpustack.ai/next-snapshot"
+	diskFencedPod    = "gpustack.ai/unused-disk-pod"
 )
 
-var errSavePending = errors.New("waiting for a restorable system disk snapshot")
+var (
+	errSavePending  = errors.New("waiting for a restorable system disk snapshot")
+	errUnusedFenced = errors.New("unused disk launch fenced")
+)
 
 // Read the live objects before accepting any previous save or deleting a Pod.
 // The stop intent stays in place across transient failures and controller restarts.
@@ -120,16 +126,57 @@ func (r *InstanceReconciler) stopDiskPod(ctx context.Context, inst *workercore.I
 		return false, r.releasePendingGuard(ctx, pod)
 	}
 	preconditions := ctrlcli.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion}
-	if err = r.saveDisk(ctx, inst, pod, pvc, launch); err != nil {
-		return false, err
+	if inst.Annotations[diskStopped] == launch.Run {
+		if inst.Annotations[diskUnused] == launch.ClaimUID+":unused" {
+			// A replacement Pod would have a different EmptyDir.
+			if inst.Annotations[diskFencedPod] != string(pod.UID) {
+				return false, errors.New("unused disk fence belongs to another Pod")
+			}
+			return false, r.Client.Delete(ctx, pod, preconditions)
+		}
+		// The controller may have restarted after recording a checkpoint but
+		// before deleting its writer. Retire that confirmation before retrying.
+		if err = r.invalidateDiskStop(ctx, inst); err != nil {
+			return false, err
+		}
 	}
-	if err = r.recordDiskStop(ctx, inst, launch, ""); err != nil {
+	launch.Unused = inst.Annotations[diskUnused] == launch.ClaimUID+":"+launch.Run
+	unused := ""
+	err = r.saveDisk(ctx, inst, pod, pvc, launch)
+	switch {
+	case errors.Is(err, errUnusedFenced):
+		inst.Annotations[diskFencedPod] = string(pod.UID)
+		unused = launch.ClaimUID + ":unused"
+	case err != nil:
+		return false, err
+	case os.Getenv(snapshotClass) != "":
+		// Persist the next snapshot name atomically with the acknowledgement.
+		// Even a crash or lost Delete reply cannot reuse this ready snapshot
+		// while the original Pod is still running.
+		inst.Annotations[diskNextSnapshot] = string(uuid.NewUUID())
+	}
+	if err = r.recordDiskStop(ctx, inst, launch, unused); err != nil {
 		return false, err
 	}
 	if err = ctx.Err(); err != nil {
 		return false, err
 	}
-	return false, r.Client.Delete(ctx, pod, preconditions)
+	err = r.Client.Delete(ctx, pod, preconditions)
+	if err != nil && unused == "" {
+		// An ambiguous Delete might already have succeeded. Only invalidate
+		// if the exact writer is still live, otherwise reconcile the deletion.
+		live := new(core.Pod)
+		if getErr := r.APIReader.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), live); getErr == nil &&
+			live.UID == pod.UID && live.DeletionTimestamp == nil {
+			err = errors.Join(err, r.invalidateDiskStop(ctx, inst))
+		}
+	}
+	return false, err
+}
+
+func (r *InstanceReconciler) invalidateDiskStop(ctx context.Context, inst *workercore.Instance) error {
+	delete(inst.Annotations, diskStopped)
+	return r.Client.Update(ctx, inst)
 }
 
 // Hold the unassigned Pod until the unused claim is recorded. If the controller
@@ -210,7 +257,64 @@ func snapshotField(o *unstructured.Unstructured, path ...string) string {
 	return value
 }
 
+// An older Pod without the shared cancellation mount may still flush its
+// initialized layer. It must never report a successful unused-disk fence.
+func hasSharedControl(pod *core.Pod) bool {
+	control, main, helper := false, false, false
+	for i := range pod.Spec.Volumes {
+		v := &pod.Spec.Volumes[i]
+		if v.Name == diskControl && v.EmptyDir != nil {
+			control = true
+		}
+	}
+	mounts := func(c *core.Container, path string, ro bool) bool {
+		for i := range c.VolumeMounts {
+			m := &c.VolumeMounts[i]
+			if m.Name == diskControl && m.MountPath == path && m.ReadOnly == ro && m.SubPath == "" && m.SubPathExpr == "" {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		if c.Name == "main" {
+			main = mounts(c, systemdisk.Control, true)
+		}
+	}
+	for i := range pod.Spec.InitContainers {
+		c := &pod.Spec.InitContainers[i]
+		if c.Name == syncName {
+			helper = mounts(c, "/control", false)
+		}
+	}
+	return control && main && helper
+}
+
+// Only a waiting first-use Pod with no evidence of a previous main container
+// may request a fence. Pod status alone never authorizes a retry.
+func canFenceUnused(pod *core.Pod, l *systemdisk.Launch) bool {
+	if l.Run != l.Origin && !l.Unused {
+		return false
+	}
+	for i := range pod.Status.ContainerStatuses {
+		c := &pod.Status.ContainerStatuses[i]
+		if c.Name == "main" {
+			return c.State.Waiting != nil && c.ContainerID == "" && c.RestartCount == 0 &&
+				c.LastTerminationState.Terminated == nil && (c.Started == nil || !*c.Started)
+		}
+	}
+	return false
+}
+
 func (r *InstanceReconciler) flushDisk(ctx context.Context, pod *core.Pod, l *systemdisk.Launch) error {
+	ready := false
+	for i := range pod.Status.InitContainerStatuses {
+		c := &pod.Status.InitContainerStatuses[i]
+		if c.Name == syncName && c.State.Running != nil && c.Ready {
+			ready = true
+		}
+	}
 	trusted := false
 	for i := range pod.Spec.InitContainers {
 		c := &pod.Spec.InitContainers[i]
@@ -222,14 +326,21 @@ func (r *InstanceReconciler) flushDisk(ctx context.Context, pod *core.Pod, l *sy
 			}
 		}
 	}
-	if !trusted || r.diskExec == nil || !validSaveConfig() {
+	if !ready || !trusted || r.diskExec == nil || !validSaveConfig() {
 		return errors.New("missing trusted disk helper")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	got, err := r.diskExec(ctx, pod, syncName, []string{"/disk-sync", "flush"})
+	op := "flush"
+	if canFenceUnused(pod, l) && hasSharedControl(pod) {
+		op = "cancel-unused"
+	}
+	got, err := r.diskExec(ctx, pod, syncName, []string{"/disk-sync", op})
 	if err != nil {
 		return fmt.Errorf("flush private disk: %w", err)
+	}
+	if op == "cancel-unused" && got == "unused:"+l.Run+":"+l.ClaimUID && ctx.Err() == nil {
+		return errUnusedFenced
 	}
 	if got != l.Run+":"+l.ClaimUID {
 		return errors.New("disk flush result does not match launch")
@@ -245,9 +356,6 @@ func (r *InstanceReconciler) saveDisk(
 	if pvc.Status.Phase != core.ClaimBound || pvc.Spec.VolumeName == "" {
 		return errors.New("system disk is not bound")
 	}
-	if err := r.flushDisk(ctx, pod, l); err != nil {
-		return err
-	}
 	pv := new(core.PersistentVolume)
 	if err := r.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: pvc.Spec.VolumeName}, pv); err != nil {
 		return err
@@ -256,13 +364,20 @@ func (r *InstanceReconciler) saveDisk(
 		pv.DeletionTimestamp != nil || pv.Status.Phase != core.VolumeBound {
 		return errors.New("system volume changed")
 	}
+	if err := r.flushDisk(ctx, pod, l); err != nil {
+		return err
+	}
 	// Reopening uses the original, flushed volume. A site can separately
 	// require a recoverable checkpoint by selecting a snapshot class.
 	if os.Getenv(snapshotClass) == "" {
 		return nil
 	}
 	snap := snapshotResource("VolumeSnapshot")
-	key := ctrlcli.ObjectKey{Namespace: inst.Namespace, Name: "gs-save-" + l.Run}
+	id := inst.Annotations[diskNextSnapshot]
+	if id == "" {
+		id = l.Run
+	}
+	key := ctrlcli.ObjectKey{Namespace: inst.Namespace, Name: "gs-save-" + id}
 	class := os.Getenv(snapshotClass)
 	err := r.APIReader.Get(ctx, key, snap)
 	if kerrors.IsNotFound(err) {

@@ -15,6 +15,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
+	"gpustack.ai/gpustack/pkg/worker/systemdisk"
 )
 
 // SystemDiskClaimPrefix reserves PVCs owned exclusively by the runtime.
@@ -32,7 +33,7 @@ var (
 // A disk is never a user-requested volume, even on a non-SSH instance or
 // when the disk runtime is disabled. Check both admission and Pod rendering.
 func validateReservedDiskInputs(spec *workercore.InstanceSpec) *field.Error {
-	const mount = "/.gpustack-system-disk"
+	const mount = systemdisk.Transport
 	conflicts := func(p string) bool {
 		if p == "" {
 			return false
@@ -60,7 +61,7 @@ func validateReservedDiskInputs(spec *workercore.InstanceSpec) *field.Error {
 		}
 	}
 	for i := range spec.Env {
-		if spec.Env[i].Name == "GPUSTACK_DISK_DESCRIPTOR" {
+		if spec.Env[i].Name == systemdisk.Descriptor {
 			return field.Forbidden(field.NewPath("spec.env").Index(i).Child("name"), "reserved system disk descriptor")
 		}
 	}

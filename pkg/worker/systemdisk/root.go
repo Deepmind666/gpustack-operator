@@ -13,7 +13,11 @@ import (
 // Mount is a private transport from kubelet to the OCI runtime. Never expose
 // this mount or its control files to a workload.
 const (
-	Mount      = "/.gpustack-system-disk"
+	// Versioned mount paths make an older node handler reject the descriptor
+	// instead of leaving the cancellation control visible in the guest.
+	Transport  = "/.gpustack-system-disk"
+	Mount      = Transport + "/private"
+	Control    = Transport + "/control"
 	Descriptor = "GPUSTACK_DISK_DESCRIPTOR"
 )
 
@@ -32,7 +36,7 @@ var personal = regexp.MustCompile("^gpustack-user-[1-9][0-9]*$")
 type Launch struct {
 	Disk
 	Run string
-	// Unused authorizes the pinned, never-scheduled claim to retry initialization.
+	// Unused authorizes the pinned, never-initialized claim to retry initialization.
 	Unused bool `json:"unused,omitempty"`
 }
 
@@ -69,14 +73,18 @@ func CheckFilesystem(dir string, fixture bool) error {
 
 // Prepare runs before runc installs any mounts or secrets. ReadWriteOncePod
 // must fence other nodes. Only a first use may populate an empty disk.
-func Prepare(dir string, l Launch) (string, error) {
-	return prepare(dir, l, true)
+// Check the per-Pod fence while holding the same lock as CancelUnused.
+func Prepare(dir, control string, l Launch) (string, error) {
+	if control == "" {
+		return "", errors.New("missing launch control")
+	}
+	return prepare(dir, l, true, control)
 }
 
 // Flush verifies the existing layout and waits for pending filesystem writes.
 // A stop cannot create an absent layout or use an empty replacement volume.
 func Flush(dir string, l Launch) error {
-	if _, err := prepare(dir, l, false); err != nil {
+	if _, err := prepare(dir, l, false, ""); err != nil {
 		return err
 	}
 	d, err := os.Open(dir)
@@ -97,17 +105,63 @@ func Flush(dir string, l Launch) error {
 	return nil
 }
 
-func prepare(dir string, l Launch, initialize bool) (string, error) {
+// CancelUnused fences a Pod that has not yet initialized the original claim.
+// The disk is mounted read-only here. Only the Pod's separate EmptyDir changes.
+// A retry observes the marker even if the helper or controller restarted.
+func CancelUnused(dir, control string, l Launch) error {
+	if control == "" || (l.Run != l.Origin && !l.Unused) {
+		return errors.New("no first-use grant")
+	}
+	d, err := lockDisk(dir, l)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	if err = requireEmptyDisk(d); err != nil {
+		return err
+	}
+	c, err := os.Open(control)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = c.Close() }()
+	if err = unix.Mkdirat(int(c.Fd()), "cancelled", 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+		return err
+	}
+	return c.Sync()
+}
+
+func lockDisk(dir string, l Launch) (*os.File, error) {
 	if err := l.Validate(); err != nil {
-		return "", err
+		return nil, err
 	}
 	d, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err = unix.Flock(int(d.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = d.Close()
+		return nil, err
+	}
+	return d, nil
+}
+
+func prepare(dir string, l Launch, initialize bool, control string) (string, error) {
+	d, err := lockDisk(dir, l)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = d.Close() }()
-	if err = unix.Flock(int(d.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return "", err
+	if control != "" {
+		c, openErr := os.Open(control)
+		if openErr != nil {
+			return "", openErr
+		}
+		defer func() { _ = c.Close() }()
+		var st unix.Stat_t
+		if !errors.Is(unix.Fstatat(int(c.Fd()), "cancelled", &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT) {
+			return "", errors.New("private disk launch cancelled or control unavailable")
+		}
 	}
 	state := filepath.Join(dir, "system-v1")
 	meta := filepath.Join(state, "identity.json")
@@ -139,14 +193,8 @@ func prepare(dir string, l Launch, initialize bool) (string, error) {
 	if !initialize || (l.Run != l.Origin && !l.Unused) {
 		return "", errors.New("missing original system disk on restart")
 	}
-	entries, err := d.ReadDir(-1)
-	if err != nil {
+	if err = requireEmptyDisk(d); err != nil {
 		return "", err
-	}
-	for _, entry := range entries {
-		if entry.Name() != "lost+found" || !entry.IsDir() {
-			return "", errors.New("refusing to initialize nonempty disk")
-		}
 	}
 	tmp, err := os.MkdirTemp(dir, ".prepare-")
 	if err != nil {
@@ -172,4 +220,17 @@ func prepare(dir string, l Launch, initialize bool) (string, error) {
 		return "", err
 	}
 	return root, d.Sync()
+}
+
+func requireEmptyDisk(d *os.File) error {
+	entries, err := d.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Name() != "lost+found" || !entry.IsDir() {
+			return errors.New("refusing to initialize nonempty disk")
+		}
+	}
+	return nil
 }

@@ -34,6 +34,7 @@ const (
 	diskRuntime   = "GPUSTACK_SYSTEM_DISK_RUNTIME"
 	diskGPU       = "GPUSTACK_SYSTEM_DISK_ACCELERATOR_RUNTIME"
 	diskVolume    = "private-system-disk"
+	diskControl   = "private-disk-control"
 	diskUnused    = "gpustack.ai/unused-disk"
 	diskUnstarted = "gpustack.ai/disk-before-scheduling"
 	diskStopped   = "gpustack.ai/saved-run"
@@ -249,6 +250,8 @@ func (r *InstanceReconciler) attachSystemDisk(ctx context.Context, inst *workerc
 	if inst.Annotations[diskStopped] != "" || inst.Annotations[diskUnused] == launch.ClaimUID+":unused" {
 		// Retire the last acknowledgement before creating another writer.
 		delete(inst.Annotations, diskStopped)
+		delete(inst.Annotations, diskNextSnapshot)
+		delete(inst.Annotations, diskFencedPod)
 		inst.Annotations[diskUnstarted] = launch.Run
 		if inst.Annotations[diskUnused] == launch.ClaimUID+":unused" {
 			inst.Annotations[diskUnused] = launch.ClaimUID + ":" + launch.Run
@@ -266,11 +269,16 @@ func (r *InstanceReconciler) attachSystemDisk(ctx context.Context, inst *workerc
 		return err
 	}
 	pod.Spec.RuntimeClassName = ptr.To(runtimeName)
-	pod.Spec.Volumes = append(pod.Spec.Volumes, core.Volume{Name: diskVolume, VolumeSource: core.VolumeSource{
+	pod.Spec.Volumes = append(pod.Spec.Volumes, core.Volume{
+		Name: diskControl, VolumeSource: core.VolumeSource{EmptyDir: &core.EmptyDirVolumeSource{}},
+	}, core.Volume{Name: diskVolume, VolumeSource: core.VolumeSource{
 		PersistentVolumeClaim: &core.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name},
 	}})
 	main := &pod.Spec.Containers[0]
-	main.VolumeMounts = append(main.VolumeMounts, core.VolumeMount{Name: diskVolume, MountPath: systemdisk.Mount})
+	main.VolumeMounts = append(main.VolumeMounts,
+		core.VolumeMount{Name: diskVolume, MountPath: systemdisk.Mount},
+		core.VolumeMount{Name: diskControl, MountPath: systemdisk.Control, ReadOnly: true},
+	)
 	main.Env = append(main.Env, core.EnvVar{Name: systemdisk.Descriptor, Value: string(descriptor)})
 	// Only this fixed helper can read the private layout. It runs outside the
 	// main container, without a service account token or access to the workspace.
@@ -279,7 +287,10 @@ func (r *InstanceReconciler) attachSystemDisk(ctx context.Context, inst *workerc
 	pod.Spec.InitContainers = append(pod.Spec.InitContainers, core.Container{
 		Name: syncName, Image: os.Getenv(diskSyncImage), Command: []string{"/disk-sync", "wait"},
 		RestartPolicy: ptr.To(core.ContainerRestartPolicyAlways),
-		VolumeMounts:  []core.VolumeMount{{Name: diskVolume, MountPath: "/disk", ReadOnly: true}},
+		VolumeMounts: []core.VolumeMount{
+			{Name: diskVolume, MountPath: "/disk", ReadOnly: true},
+			{Name: diskControl, MountPath: "/control"},
+		},
 		Env: []core.EnvVar{
 			{Name: "DISK_LAUNCH", Value: string(descriptor)},
 			{Name: snapshotClass, Value: os.Getenv(snapshotClass)},

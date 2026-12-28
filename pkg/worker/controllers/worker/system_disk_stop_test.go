@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 	core "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	ctrlcli "sigs.k8s.io/controller-runtime/pkg/client"
 
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
@@ -80,7 +82,7 @@ func TestSystemDiskCancelledBeforeScheduling(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(env[len(env)-1].Value), &l))
 	require.True(t, l.Unused)
 	require.NotEqual(t, l.Run, l.Origin)
-	_, err := systemdisk.Prepare(t.TempDir(), l)
+	_, err := systemdisk.Prepare(t.TempDir(), t.TempDir(), l)
 	require.NoError(t, err)
 	key := ctrlcli.ObjectKey{Namespace: inst.Namespace, Name: SystemDiskClaimPrefix + l.Environment}
 	require.NoError(t, r.Client.Delete(ctx, &core.PersistentVolumeClaim{ObjectMeta: meta.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}))
@@ -99,6 +101,10 @@ func testRunningDisk(t *testing.T, class string) (*workercore.Instance, *Instanc
 	require.NoError(t, r.allowDiskScheduling(ctx, inst, pod))
 	pod.Spec.NodeName = "node1"
 	require.NoError(t, r.Client.Update(ctx, pod))
+	pod.Status.InitContainerStatuses = []core.ContainerStatus{{Name: syncName, Ready: true, State: core.ContainerState{
+		Running: &core.ContainerStateRunning{},
+	}}}
+	require.NoError(t, r.Client.Status().Update(ctx, pod))
 	inst.Spec.Stop = true
 	require.NoError(t, r.Client.Update(ctx, inst))
 	return inst, r, pod
@@ -246,4 +252,181 @@ func TestSystemDiskCannotDowngradeCheckpoint(t *testing.T) {
 	_, err = r.stopDiskPod(t.Context(), inst, l)
 	require.Error(t, err)
 	require.NoError(t, r.Client.Get(t.Context(), ctrlcli.ObjectKeyFromObject(pod), pod))
+}
+
+// The node and helper are ready but the guest image has never been pulled.
+func TestSystemDiskStopImagePullBackOff(t *testing.T) {
+	ctx := t.Context()
+	inst, r, pod := testRunningDisk(t, "private")
+	l, err := diskIdentity(inst)
+	require.NoError(t, err)
+	pod.Status.ContainerStatuses = []core.ContainerStatus{{Name: "main", State: core.ContainerState{
+		Waiting: &core.ContainerStateWaiting{Reason: "ImagePullBackOff"},
+	}}}
+	require.NoError(t, r.Client.Status().Update(ctx, pod))
+	r.diskExec = func(_ context.Context, _ *core.Pod, container string, argv []string) (string, error) {
+		require.Equal(t, syncName, container)
+		if argv[1] == "cancel-unused" {
+			return "unused:" + l.Run + ":disk-id", nil
+		}
+		return "", syscall.ENOENT
+	}
+	client := r.Client
+	r.Client = diskDeleteConflict{client}
+	_, err = r.stopDiskPod(ctx, inst, l)
+	require.True(t, kerrors.IsConflict(err))
+	r.Client = client
+	r.diskExec = nil
+	require.NoError(t, client.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), inst))
+	require.Equal(t, string(pod.UID), inst.Annotations[diskFencedPod])
+	wrong := inst.DeepCopy()
+	wrong.Annotations[diskFencedPod] = "another-pod"
+	_, err = r.stopDiskPod(ctx, wrong, l)
+	require.ErrorContains(t, err, "another Pod")
+	_, err = r.stopDiskPod(ctx, inst, l)
+	require.NoError(t, err)
+	require.True(t, kerrors.IsNotFound(r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), pod)))
+	require.NoError(t, r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), inst))
+	require.Equal(t, l.Run, inst.Annotations[diskStopped])
+	require.Equal(t, "disk-id:unused", inst.Annotations[diskUnused])
+	_, _, next := diskFixture(t)
+	t.Setenv(snapshotClass, "private")
+	inst.Spec.Stop = false
+	inst.Spec.Env[2].Value = "cccccccccccc4ccc8ccccccccccccccc"
+	require.NoError(t, r.Client.Update(ctx, inst))
+	require.NoError(t, r.attachSystemDisk(ctx, inst, next, false))
+	require.Empty(t, inst.Annotations[diskFencedPod])
+	env := next.Spec.Containers[0].Env
+	var retry systemdisk.Launch
+	require.NoError(t, json.Unmarshal([]byte(env[len(env)-1].Value), &retry))
+	require.True(t, retry.Unused)
+	require.Equal(t, "disk-id", retry.ClaimUID)
+}
+
+type diskDeleteConflict struct {
+	ctrlcli.Client
+}
+
+func (c diskDeleteConflict) Delete(ctx context.Context, obj ctrlcli.Object, opts ...ctrlcli.DeleteOption) error {
+	if _, ok := obj.(*core.Pod); ok {
+		return kerrors.NewConflict(core.Resource("pods"), obj.GetName(), syscall.EAGAIN)
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+func readyTestCheckpoint(t *testing.T, r *InstanceReconciler, snap *unstructured.Unstructured, name string) {
+	t.Helper()
+	ctx := t.Context()
+	snap.Object["status"] = map[string]any{"readyToUse": true, "boundVolumeSnapshotContentName": name}
+	require.NoError(t, r.Client.Update(ctx, snap))
+	content := snapshotResource("VolumeSnapshotContent")
+	content.SetName(name)
+	content.Object["spec"] = map[string]any{
+		"driver": "test.csi", "deletionPolicy": "Delete", "source": map[string]any{"volumeHandle": "original"},
+		"volumeSnapshotRef": map[string]any{"uid": string(snap.GetUID())},
+	}
+	content.Object["status"] = map[string]any{"readyToUse": true, "snapshotHandle": name}
+	require.NoError(t, r.Client.Create(ctx, content))
+}
+
+func TestSystemDiskRetryAfterDeleteConflict(t *testing.T) {
+	ctx := t.Context()
+	inst, r, pod := testRunningDisk(t, "private")
+	l, err := diskIdentity(inst)
+	require.NoError(t, err)
+	var flushed []string
+	version := "v1"
+	r.diskExec = func(context.Context, *core.Pod, string, []string) (string, error) {
+		flushed = append(flushed, version)
+		return l.Run + ":disk-id", nil
+	}
+	_, err = r.stopDiskPod(ctx, inst, l)
+	require.ErrorIs(t, err, errSavePending)
+	key := ctrlcli.ObjectKey{Namespace: inst.Namespace, Name: "gs-save-" + l.Run}
+	first := snapshotResource("VolumeSnapshot")
+	require.NoError(t, r.Client.Get(ctx, key, first))
+	readyTestCheckpoint(t, r, first, "v1")
+	writer := r.Client
+	r.Client = diskDeleteConflict{writer}
+	_, err = r.stopDiskPod(ctx, inst, l)
+	require.True(t, kerrors.IsConflict(err))
+	require.Empty(t, inst.Annotations[diskStopped])
+	version = "v2"
+	// Simulate a controller restart. The old snapshot must remain, but the
+	// next stop attempt must take a fresh one before it can delete the writer.
+	r.Client = writer
+	require.NoError(t, writer.Get(ctx, ctrlcli.ObjectKeyFromObject(inst), inst))
+	_, err = r.stopDiskPod(ctx, inst, l)
+	require.ErrorIs(t, err, errSavePending)
+	require.Equal(t, "v2", flushed[len(flushed)-1])
+	require.Empty(t, inst.Annotations[diskStopped])
+	require.NoError(t, writer.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), pod))
+	snaps := &unstructured.UnstructuredList{}
+	snaps.SetGroupVersionKind(snapshotResource("VolumeSnapshotList").GroupVersionKind())
+	require.NoError(t, writer.List(ctx, snaps, ctrlcli.InNamespace(inst.Namespace)))
+	require.Len(t, snaps.Items, 2)
+	for i := range snaps.Items {
+		if snaps.Items[i].GetName() != key.Name {
+			readyTestCheckpoint(t, r, &snaps.Items[i], "v2")
+		}
+	}
+	_, err = r.stopDiskPod(ctx, inst, l)
+	require.NoError(t, err)
+	require.True(t, kerrors.IsNotFound(writer.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), pod)))
+	require.NoError(t, writer.Get(ctx, key, first))
+	require.Equal(t, "v1", snapshotField(first, "status", "boundVolumeSnapshotContentName"))
+}
+
+func TestSystemDiskCancelRequiresTrustedFirstUse(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		change   func(*testing.T, *core.Pod)
+		wantExec bool
+	}{
+		{"helper not ready", func(_ *testing.T, p *core.Pod) { p.Status.InitContainerStatuses[0].Ready = false }, false},
+		{"helper image changed", func(t *testing.T, _ *core.Pod) {
+			t.Setenv(diskSyncImage, "example.org/other@sha256:"+strings.Repeat("f", 64))
+		}, false},
+		{"guest ran before", func(_ *testing.T, p *core.Pod) { p.Status.ContainerStatuses[0].RestartCount = 1 }, true},
+		{"older mount layout", func(_ *testing.T, p *core.Pod) {
+			p.Spec.Containers[0].VolumeMounts = nil
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			inst, r, pod := testRunningDisk(t, "")
+			l, err := diskIdentity(inst)
+			require.NoError(t, err)
+			pod.Status.ContainerStatuses = []core.ContainerStatus{{Name: "main", State: core.ContainerState{
+				Waiting: &core.ContainerStateWaiting{Reason: "ErrImagePull"},
+			}}}
+			tc.change(t, pod)
+			l.ClaimUID = inst.Annotations[diskPin]
+			called := false
+			r.diskExec = func(_ context.Context, _ *core.Pod, _ string, argv []string) (string, error) {
+				called = true
+				require.Equal(t, []string{"/disk-sync", "flush"}, argv)
+				return "unused:" + l.Run + ":" + l.ClaimUID, nil
+			}
+			require.Error(t, r.flushDisk(ctx, pod, l))
+			require.Equal(t, tc.wantExec, called)
+			require.Empty(t, inst.Annotations[diskUnused])
+			require.NoError(t, r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), pod))
+		})
+	}
+}
+
+func TestSystemDiskStopRejectsChangedBase(t *testing.T) {
+	inst, r, pod := testRunningDisk(t, "")
+	ctx := t.Context()
+	changed := inst.DeepCopy()
+	changed.Spec.Image = testSSHRegistry + "/base@sha256:" + strings.Repeat("d", 64)
+	require.NotNil(t, ImmutableSystemDisk(inst, changed))
+	l, err := diskIdentity(changed)
+	require.NoError(t, err)
+	_, err = r.stopDiskPod(ctx, changed, l)
+	require.ErrorContains(t, err, "Pod changed")
+	require.NoError(t, r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), pod))
+	require.Nil(t, pod.DeletionTimestamp)
+	require.Empty(t, changed.Annotations[diskUnused])
 }

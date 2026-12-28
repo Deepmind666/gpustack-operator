@@ -21,14 +21,14 @@ func TestMissingOrDirtyDisk(t *testing.T) {
 		t.Fatal("accepted directory within host filesystem")
 	}
 	launch.Run = "cccccccccccc4ccc8ccccccccccccccc"
-	if _, err := Prepare(dir, launch); err == nil {
+	if _, err := Prepare(dir, t.TempDir(), launch); err == nil {
 		t.Fatal("initialized replacement on restart")
 	}
 	launch.Run = launch.Origin
 	if err := os.WriteFile(filepath.Join(dir, "unrelated"), []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Prepare(dir, launch); err == nil {
+	if _, err := Prepare(dir, t.TempDir(), launch); err == nil {
 		t.Fatal("accepted nonempty disk")
 	}
 }
@@ -39,7 +39,7 @@ func TestPrivateWritableLayer(t *testing.T) {
 	}
 	launch := launchFixture()
 	dir := t.TempDir()
-	upper, err := Prepare(dir, launch)
+	upper, err := Prepare(dir, t.TempDir(), launch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestPrivateWritableLayer(t *testing.T) {
 		t.Fatal(err)
 	}
 	launch.Run = "cccccccccccc4ccc8ccccccccccccccc"
-	again, err := Prepare(dir, launch)
+	again, err := Prepare(dir, t.TempDir(), launch)
 	if err != nil || again != upper {
 		t.Fatalf("restart %s: %v", again, err)
 	}
@@ -60,7 +60,7 @@ func TestPrivateWritableLayer(t *testing.T) {
 	} {
 		changed := launch
 		modify(&changed)
-		if _, err = Prepare(dir, changed); err == nil {
+		if _, err = Prepare(dir, t.TempDir(), changed); err == nil {
 			t.Fatal("crossed a disk identity boundary")
 		}
 	}
@@ -73,7 +73,7 @@ func TestPrivateWritableLayer(t *testing.T) {
 	if err = os.Symlink(dir, upper); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = Prepare(dir, launch); err == nil {
+	if _, err = Prepare(dir, t.TempDir(), launch); err == nil {
 		t.Fatal("followed a symlink in trusted layout")
 	}
 }
@@ -88,11 +88,11 @@ func TestSystemDiskFlushDoesNotInitialize(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(dir, "system-v1")); !os.IsNotExist(err) {
 		t.Fatal("flush created the missing disk")
 	}
-	if _, err := Prepare(dir, l); err != nil {
+	if _, err := Prepare(dir, t.TempDir(), l); err != nil {
 		t.Fatal(err)
 	}
 	l.Unused = false
-	if _, err := Prepare(t.TempDir(), l); err == nil {
+	if _, err := Prepare(t.TempDir(), t.TempDir(), l); err == nil {
 		t.Fatal("unused grant survived a new launch")
 	}
 	if os.Geteuid() == 0 {
@@ -102,6 +102,70 @@ func TestSystemDiskFlushDoesNotInitialize(t *testing.T) {
 		l.ClaimUID = "new"
 		if Flush(dir, l) == nil {
 			t.Fatal("accepted a replacement")
+		}
+	}
+}
+
+func TestSystemDiskCancelUnused(t *testing.T) {
+	launch := launchFixture()
+	dir, control := t.TempDir(), t.TempDir()
+	// Both operations use a read-only directory descriptor, including when
+	// the helper's bind mount is read-only.
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := CancelUnused(dir, control, launch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("mutated private disk during cancellation: %v %v", entries, err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Prepare(dir, control, launch); err == nil {
+		t.Fatal("late writer passed a cancelled launch")
+	}
+	launch.Run = "cccccccccccc4ccc8ccccccccccccccc"
+	if err := CancelUnused(dir, t.TempDir(), launch); err == nil {
+		t.Fatal("granted initialization on a lost disk")
+	}
+	if _, err := Prepare(dir, t.TempDir(), launch); err == nil {
+		t.Fatal("accepted replacement without the unused grant")
+	}
+	launch.Unused = true
+	if _, err := Prepare(dir, t.TempDir(), launch); err != nil {
+		t.Fatal(err)
+	}
+	if err := CancelUnused(dir, t.TempDir(), launch); err == nil {
+		t.Fatal("accepted initialized disk as unused")
+	}
+	if _, err := Prepare(dir, control, launchFixture()); err == nil {
+		t.Fatal("cancelled Pod reused the initialized layer")
+	}
+	if _, err := Prepare(t.TempDir(), "", launchFixture()); err == nil {
+		t.Fatal("accepted missing cancellation control")
+	}
+}
+
+func TestSystemDiskCancelRacesPrepare(t *testing.T) {
+	for range 8 {
+		l, dir, control := launchFixture(), t.TempDir(), t.TempDir()
+		cancel := make(chan error, 1)
+		go func() { cancel <- CancelUnused(dir, control, l) }()
+		_, startErr := Prepare(dir, control, l)
+		cancelErr := <-cancel
+		if startErr == nil && cancelErr == nil {
+			t.Fatal("both cancellation and the writer succeeded")
+		}
+		if cancelErr == nil {
+			if _, err := Prepare(dir, control, l); err == nil {
+				t.Fatal("a cancelled launch initialized the disk")
+			}
+		} else if startErr == nil && CancelUnused(dir, control, l) == nil {
+			t.Fatal("a started launch was treated as unused")
 		}
 	}
 }
