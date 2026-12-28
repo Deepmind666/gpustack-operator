@@ -37,28 +37,23 @@ is deleted or its `ClusterQueue` enters `HoldAndDrain`, the controller sets `spe
 automatically; setting `spec.inactive: true` on an `InstanceType` (`Hold`) blocks new admission
 without stopping running `Instance`s.
 
-For an enrolled private disk, stop requires a filesystem flush and a ready CSI snapshot before
-the controller deletes the running Pod. The controller checks the run, Pod UID, claim UID, volume
-handle, snapshot content binding and driver. A failed save keeps the Pod and earlier checkpoints
-and reports a retry in `status.phaseMessage`.
+An enrolled private disk requires a successful filesystem flush before stop. The controller
+verifies the run, Pod UID, claim UID and bound volume. On failure it retains the Pod and reports a
+retry in `status.phaseMessage`. Check disk space and storage connectivity. Applications must
+finish writing their data before the user requests a stop.
 
-Check capacity and storage connectivity before
-retrying. The controller retries automatically. A snapshot is a filesystem checkpoint. Applications
-must finish writing their own data before the user requests a stop.
-
-A first launch cancelled before scheduling can initialize only the original unused claim on retry.
+Canceling a launch before scheduling allows only its original unused claim to initialize on retry.
 A bound private volume adds its required node affinity to the workspace placement constraints.
-Restart uses the original writable layer. Recovery from a checkpoint is an administrator operation.
-Deleting the Instance also removes its owned checkpoints.
+Immediate binding waits for the volume before scheduling. Restart uses the original writable layer.
 
-Before enrolling workloads, install the private runtime handler and the CSI snapshot controller.
-Configure `GPUSTACK_SYSTEM_DISK_SNAPSHOT_CLASS` with a matching driver and `Delete` policy.
-Pin `GPUSTACK_SYSTEM_DISK_SYNC_IMAGE` by digest to a build of `cmd/gpustack-disk-sync` with
-the binary at `/disk-sync`.
+Before enrollment, install the private runtime handler and pin `GPUSTACK_SYSTEM_DISK_SYNC_IMAGE`
+by digest to a build of `cmd/gpustack-disk-sync` with the binary at `/disk-sync`. The native sidecar
+mounts only the private disk, read-only. Verify scheduling gates and worker access to Pod exec.
 
-The native sidecar mounts only the private disk, read-only. The worker
-needs access to Pod exec, snapshot creation, deletion, and snapshot and content reads. Verify
-these requirements with a disposable instance and a restore test before enabling enrollment.
+Optionally require a CSI checkpoint by setting `GPUSTACK_SYSTEM_DISK_SNAPSHOT_CLASS` at launch.
+Use a matching driver and `Delete` policy. Verify snapshot creation, deletion, content reads and
+a test restore. The controller waits for a matching ready snapshot before releasing compute.
+Earlier checkpoints remain until Instance deletion. Recovery from a checkpoint is manual.
 
 ### Step 2: Edit stopped workspace
 

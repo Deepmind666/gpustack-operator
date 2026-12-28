@@ -10,6 +10,7 @@ import (
 	core "k8s.io/api/core/v1"
 	storage "k8s.io/api/storage/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -30,7 +31,7 @@ func diskFixture(t *testing.T) (*workercore.Instance, *InstanceReconciler, *core
 	t.Setenv(instanceSSHPVCEnv, "container")
 	t.Setenv(diskStorage, "exclusive")
 	t.Setenv(diskRuntime, "disk")
-	t.Setenv(snapshotClass, "private")
+	t.Setenv(snapshotClass, "")
 	t.Setenv(diskSyncImage, "example.org/sync@sha256:"+strings.Repeat("a", 64))
 	t.Setenv(diskRequest, "1Gi")
 	t.Setenv(diskGPU, "")
@@ -50,6 +51,9 @@ func diskFixture(t *testing.T) (*workercore.Instance, *InstanceReconciler, *core
 	cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithStatusSubresource(&workercore.Instance{}).WithObjects(inst, class).WithInterceptorFuncs(ctrlinterceptor.Funcs{
 		Create: func(ctx context.Context, c ctrlcli.WithWatch, obj ctrlcli.Object, opts ...ctrlcli.CreateOption) error {
 			obj.SetUID(types.UID("disk-id"))
+			if strings.HasSuffix(obj.GetName(), "eeeeeeeeeeee4eee8eeeeeeeeeeeeeee") {
+				obj.SetUID("other-claim")
+			}
 			return c.Create(ctx, obj, opts...)
 		},
 	}).Build()
@@ -145,4 +149,55 @@ func TestSystemDiskFailsClosed(t *testing.T) {
 		PersistentVolumeClaim: &core.PersistentVolumeClaimVolumeSource{ClaimName: SystemDiskClaimPrefix + "foreign"},
 	}})
 	require.Error(t, r.attachSystemDisk(t.Context(), inst, pod, false))
+}
+
+func TestSystemDiskSeparateCapacity(t *testing.T) {
+	for _, size := range []string{"39G", "40G", "41G", "64Gi", "128Gi"} {
+		t.Run(size, func(t *testing.T) {
+			inst, r, pod := diskFixture(t)
+			t.Setenv(diskRequest, size)
+			inst.Spec.Resources.LocalStorage = resource.MustParse("15Gi")
+			require.Nil(t, ValidateSystemDisk(inst))
+			require.NoError(t, r.attachSystemDisk(t.Context(), inst, pod, false))
+			l, err := diskIdentity(inst)
+			require.NoError(t, err)
+			pvc, err := r.diskClaim(t.Context(), inst, l)
+			require.NoError(t, err)
+			capacity := pvc.Spec.Resources.Requests[core.ResourceStorage]
+			require.Equal(t, 0, capacity.Cmp(resource.MustParse(size)))
+			require.Equal(t, "15Gi", inst.Spec.Resources.LocalStorage.String())
+		})
+	}
+}
+
+func TestSystemDiskOneOwnerTwoInstances(t *testing.T) {
+	ctx := t.Context()
+	a, r, pod := diskFixture(t)
+	b := a.DeepCopy()
+	b.Name = "other"
+	b.UID = ""
+	b.ResourceVersion = ""
+	b.Spec.Env[0].Value = "eeeeeeeeeeee4eee8eeeeeeeeeeeeeee"
+	b.Spec.Env[1].Value = "ffffffffffff4fff8fffffffffffffff"
+	b.Spec.Env[2].Value = b.Spec.Env[1].Value
+	require.NoError(t, r.Client.Create(ctx, b))
+	require.Equal(t, a.Spec.Volume.Persistent, b.Spec.Volume.Persistent)
+	require.NoError(t, r.attachSystemDisk(ctx, a, pod, false))
+	la, err := diskIdentity(a)
+	require.NoError(t, err)
+	lb, err := diskIdentity(b)
+	require.NoError(t, err)
+	first, err := r.diskClaim(ctx, a, la)
+	require.NoError(t, err)
+	second, err := r.diskClaim(ctx, b, lb)
+	require.NoError(t, err)
+	require.NotEqual(t, first.Name, second.Name)
+	require.NotEqual(t, first.UID, second.UID)
+	a.DeletionTimestamp = ptr.To(meta.Now())
+	_, err = r.deleteSystemDisk(ctx, a)
+	require.NoError(t, err)
+	require.True(t, kerrors.IsNotFound(r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(first), first)))
+	still, err := r.diskClaim(ctx, b, lb)
+	require.NoError(t, err)
+	require.Equal(t, second.UID, still.UID)
 }

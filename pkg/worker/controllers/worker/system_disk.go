@@ -54,7 +54,8 @@ func hasSystemDiskOrigin(inst *workercore.Instance) bool {
 func validSaveConfig() bool {
 	image, digest, found := strings.Cut(os.Getenv(diskSyncImage), "@sha256:")
 	return found && image != "" && len(digest) == 64 &&
-		strings.Trim(digest, "0123456789abcdef") == "" && len(validation.IsDNS1123Subdomain(os.Getenv(snapshotClass))) == 0
+		strings.Trim(digest, "0123456789abcdef") == "" &&
+		(os.Getenv(snapshotClass) == "" || len(validation.IsDNS1123Subdomain(os.Getenv(snapshotClass))) == 0)
 }
 
 func diskIdentity(inst *workercore.Instance) (*systemdisk.Launch, error) {
@@ -279,7 +280,10 @@ func (r *InstanceReconciler) attachSystemDisk(ctx context.Context, inst *workerc
 		Name: syncName, Image: os.Getenv(diskSyncImage), Command: []string{"/disk-sync", "wait"},
 		RestartPolicy: ptr.To(core.ContainerRestartPolicyAlways),
 		VolumeMounts:  []core.VolumeMount{{Name: diskVolume, MountPath: "/disk", ReadOnly: true}},
-		Env:           []core.EnvVar{{Name: "DISK_LAUNCH", Value: string(descriptor)}},
+		Env: []core.EnvVar{
+			{Name: "DISK_LAUNCH", Value: string(descriptor)},
+			{Name: snapshotClass, Value: os.Getenv(snapshotClass)},
+		},
 		SecurityContext: &core.SecurityContext{
 			RunAsUser:                ptr.To[int64](0),
 			ReadOnlyRootFilesystem:   ptr.To(true),

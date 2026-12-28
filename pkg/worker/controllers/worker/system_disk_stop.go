@@ -215,7 +215,11 @@ func (r *InstanceReconciler) flushDisk(ctx context.Context, pod *core.Pod, l *sy
 	for i := range pod.Spec.InitContainers {
 		c := &pod.Spec.InitContainers[i]
 		if c.Name == syncName && c.Image == os.Getenv(diskSyncImage) {
-			trusted = true
+			for _, env := range c.Env {
+				if env.Name == snapshotClass && env.Value == os.Getenv(snapshotClass) {
+					trusted = true
+				}
+			}
 		}
 	}
 	if !trusted || r.diskExec == nil || !validSaveConfig() {
@@ -243,6 +247,19 @@ func (r *InstanceReconciler) saveDisk(
 	}
 	if err := r.flushDisk(ctx, pod, l); err != nil {
 		return err
+	}
+	pv := new(core.PersistentVolume)
+	if err := r.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: pvc.Spec.VolumeName}, pv); err != nil {
+		return err
+	}
+	if pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.UID != pvc.UID || pv.Spec.CSI == nil || pv.Spec.CSI.VolumeHandle == "" ||
+		pv.DeletionTimestamp != nil || pv.Status.Phase != core.VolumeBound {
+		return errors.New("system volume changed")
+	}
+	// Reopening uses the original, flushed volume. A site can separately
+	// require a recoverable checkpoint by selecting a snapshot class.
+	if os.Getenv(snapshotClass) == "" {
+		return nil
 	}
 	snap := snapshotResource("VolumeSnapshot")
 	key := ctrlcli.ObjectKey{Namespace: inst.Namespace, Name: "gs-save-" + l.Run}
@@ -284,18 +301,10 @@ func (r *InstanceReconciler) saveDisk(
 	if !ready {
 		return errSavePending
 	}
-	return r.verifySnapshot(ctx, snap, pvc)
+	return r.verifySnapshot(ctx, snap, pv)
 }
 
-func (r *InstanceReconciler) verifySnapshot(ctx context.Context, snap *unstructured.Unstructured, pvc *core.PersistentVolumeClaim) error {
-	pv := new(core.PersistentVolume)
-	if err := r.APIReader.Get(ctx, ctrlcli.ObjectKey{Name: pvc.Spec.VolumeName}, pv); err != nil {
-		return err
-	}
-	if pv.Spec.ClaimRef == nil || pv.Spec.ClaimRef.UID != pvc.UID || pv.Spec.CSI == nil || pv.Spec.CSI.VolumeHandle == "" ||
-		pv.DeletionTimestamp != nil || pv.Status.Phase != core.VolumeBound {
-		return errors.New("system volume changed")
-	}
+func (r *InstanceReconciler) verifySnapshot(ctx context.Context, snap *unstructured.Unstructured, pv *core.PersistentVolume) error {
 	content := snapshotResource("VolumeSnapshotContent")
 	name := snapshotField(snap, "status", "boundVolumeSnapshotContentName")
 	if name == "" {

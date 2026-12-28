@@ -88,10 +88,11 @@ func TestSystemDiskCancelledBeforeScheduling(t *testing.T) {
 	require.Error(t, err)
 }
 
-func testRunningDisk(t *testing.T) (*workercore.Instance, *InstanceReconciler, *core.Pod) {
+func testRunningDisk(t *testing.T, class string) (*workercore.Instance, *InstanceReconciler, *core.Pod) {
 	t.Helper()
 	ctx := t.Context()
 	inst, r, pod := diskFixture(t)
+	t.Setenv(snapshotClass, class)
 	bindTestDisk(t, r, inst)
 	require.NoError(t, r.attachSystemDisk(ctx, inst, pod, false))
 	require.NoError(t, r.Client.Create(ctx, pod))
@@ -107,7 +108,7 @@ func TestSystemDiskFailedSaveKeepsPodAndCheckpoint(t *testing.T) {
 	ctx := t.Context()
 	for name, failure := range map[string]error{"full": syscall.ENOSPC, "storage": syscall.EIO, "interrupted": context.Canceled, "wrong-run": nil} {
 		t.Run(name, func(t *testing.T) {
-			inst, r, pod := testRunningDisk(t)
+			inst, r, pod := testRunningDisk(t, "private")
 			old := snapshotResource("VolumeSnapshot")
 			old.SetNamespace(inst.Namespace)
 			old.SetName("gs-save-previous")
@@ -138,7 +139,7 @@ func TestSystemDiskFailedSaveKeepsPodAndCheckpoint(t *testing.T) {
 
 func TestSystemDiskStopWaitsForVerifiedSnapshot(t *testing.T) {
 	ctx := t.Context()
-	inst, r, pod := testRunningDisk(t)
+	inst, r, pod := testRunningDisk(t, "private")
 	l, err := diskIdentity(inst)
 	require.NoError(t, err)
 	r.diskExec = func(context.Context, *core.Pod, string, []string) (string, error) { return l.Run + ":disk-id", nil }
@@ -208,7 +209,7 @@ func TestSystemDiskStopInterruptedBeforeCreate(t *testing.T) {
 }
 
 func TestSystemDiskUnknownWriterCannotBeReinitialized(t *testing.T) {
-	inst, r, pod := testRunningDisk(t)
+	inst, r, pod := testRunningDisk(t, "private")
 	require.Empty(t, inst.Annotations[diskUnstarted])
 	require.NotContains(t, pod.Spec.SchedulingGates, core.PodSchedulingGate{Name: diskUnstarted})
 	require.NoError(t, r.Client.Delete(t.Context(), pod))
@@ -217,4 +218,32 @@ func TestSystemDiskUnknownWriterCannotBeReinitialized(t *testing.T) {
 	_, err = r.stopDiskPod(t.Context(), inst, l)
 	require.ErrorContains(t, err, "missing Pod")
 	require.Empty(t, inst.Annotations[diskUnused])
+}
+
+func TestSystemDiskFlushOnly(t *testing.T) {
+	inst, r, pod := testRunningDisk(t, "")
+	ctx := t.Context()
+	l, err := diskIdentity(inst)
+	require.NoError(t, err)
+	r.diskExec = func(context.Context, *core.Pod, string, []string) (string, error) { return "", syscall.EIO }
+	_, err = r.stopDiskPod(ctx, inst, l)
+	require.ErrorIs(t, err, syscall.EIO)
+	require.NoError(t, r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), pod))
+	r.diskExec = func(context.Context, *core.Pod, string, []string) (string, error) { return l.Run + ":disk-id", nil }
+	_, err = r.stopDiskPod(ctx, inst, l)
+	require.NoError(t, err)
+	require.True(t, kerrors.IsNotFound(r.Client.Get(ctx, ctrlcli.ObjectKeyFromObject(pod), pod)))
+	_, err = r.diskClaim(ctx, inst, l)
+	require.NoError(t, err)
+}
+
+func TestSystemDiskCannotDowngradeCheckpoint(t *testing.T) {
+	inst, r, pod := testRunningDisk(t, "private")
+	t.Setenv(snapshotClass, "")
+	l, err := diskIdentity(inst)
+	require.NoError(t, err)
+	r.diskExec = func(context.Context, *core.Pod, string, []string) (string, error) { return l.Run + ":disk-id", nil }
+	_, err = r.stopDiskPod(t.Context(), inst, l)
+	require.Error(t, err)
+	require.NoError(t, r.Client.Get(t.Context(), ctrlcli.ObjectKeyFromObject(pod), pod))
 }
