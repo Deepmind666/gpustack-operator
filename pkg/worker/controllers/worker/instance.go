@@ -15,6 +15,7 @@ import (
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	utilversion "k8s.io/apimachinery/pkg/util/version"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlbuilder "sigs.k8s.io/controller-runtime/pkg/builder"
@@ -52,6 +53,7 @@ import (
 type InstanceReconciler struct {
 	Client    ctrlcli.Client
 	APIReader ctrlcli.Reader
+	diskExec  modelDeploymentDrainExec
 }
 
 var _ ctrlreconcile.Reconciler = (*InstanceReconciler)(nil)
@@ -192,6 +194,11 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			}
 		}
 
+		if pod != nil && inst.Annotations[diskPin] != "" {
+			if err = r.releasePendingGuard(ctx, pod); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		if pod != nil && pod.DeletionTimestamp == nil {
 			err = r.deleteBackingPod(ctx, inst, pod)
 			if err != nil {
@@ -267,6 +274,9 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// releasing it here would make every stop/start cycle hand out different ones. It is deleted
 	// with the Instance, or on the next start if spec.ports was cleared while stopped.
 	if inst.Spec.Stop {
+		if inst.Annotations[diskPin] != "" || hasSystemDiskOrigin(inst) {
+			return r.reconcileDiskStop(ctx, inst)
+		}
 		// Pod already deleted, mark the Instance as stopped.
 		if pod == nil {
 			if inst.Status.Phase == InstancePhaseStopped {
@@ -1185,6 +1195,11 @@ func alignServiceToInstance(svc, desired *core.Service) bool {
 func (r *InstanceReconciler) SetupController(_ context.Context, opts controller.SetupOptions) error {
 	r.Client = opts.Manager.GetClient()
 	r.APIReader = opts.Manager.GetAPIReader()
+	coreClient, err := corev1client.NewForConfig(opts.Manager.GetConfig())
+	if err != nil {
+		return err
+	}
+	r.diskExec = newModelDeploymentDrainCollector(r.Client, r.APIReader, opts.Manager.GetConfig(), coreClient).execInto
 
 	dedupWindow := ctrlhandlerx.NewDedupWindow[ctrlreconcile.Request]()
 

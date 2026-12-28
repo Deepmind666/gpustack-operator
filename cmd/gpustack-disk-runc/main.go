@@ -78,7 +78,8 @@ func rewrite(bundle string) error {
 	if !found && disk == "" {
 		var annotations map[string]string
 		if json.Unmarshal(spec["annotations"], &annotations) == nil &&
-			(annotations["io.kubernetes.cri.container-type"] == "sandbox" || annotations["io.kubernetes.cri.container-name"] == "instance-ssh-runtime") {
+			(annotations["io.kubernetes.cri.container-type"] == "sandbox" || annotations["io.kubernetes.cri.container-name"] == "instance-ssh-runtime" ||
+				annotations["io.kubernetes.cri.container-name"] == "system-disk-sync") {
 			return nil
 		}
 		return errors.New("missing system disk configuration")

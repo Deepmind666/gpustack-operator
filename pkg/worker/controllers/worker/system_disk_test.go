@@ -30,6 +30,8 @@ func diskFixture(t *testing.T) (*workercore.Instance, *InstanceReconciler, *core
 	t.Setenv(instanceSSHPVCEnv, "container")
 	t.Setenv(diskStorage, "exclusive")
 	t.Setenv(diskRuntime, "disk")
+	t.Setenv(snapshotClass, "private")
+	t.Setenv(diskSyncImage, "example.org/sync@sha256:"+strings.Repeat("a", 64))
 	t.Setenv(diskRequest, "1Gi")
 	t.Setenv(diskGPU, "")
 	inst.Spec.Volume = workercore.InstanceVolume{Persistent: &core.LocalObjectReference{Name: "files"}}
@@ -40,7 +42,7 @@ func diskFixture(t *testing.T) (*workercore.Instance, *InstanceReconciler, *core
 		{Name: "GPUSTACK_RUN_ID", Value: first},
 	}
 	class := &storage.StorageClass{ObjectMeta: meta.ObjectMeta{Name: "exclusive"}, ReclaimPolicy: ptr.To(core.PersistentVolumeReclaimDelete)}
-	cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(inst, class).WithInterceptorFuncs(ctrlinterceptor.Funcs{
+	cli := ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).WithStatusSubresource(&workercore.Instance{}).WithObjects(inst, class).WithInterceptorFuncs(ctrlinterceptor.Funcs{
 		Create: func(ctx context.Context, c ctrlcli.WithWatch, obj ctrlcli.Object, opts ...ctrlcli.CreateOption) error {
 			obj.SetUID(types.UID("disk-id"))
 			return c.Create(ctx, obj, opts...)
@@ -66,7 +68,11 @@ func TestSystemDiskLifecycle(t *testing.T) {
 	require.Equal(t, []core.PersistentVolumeAccessMode{core.ReadWriteOncePod}, claim.Spec.AccessModes)
 	require.Equal(t, systemdisk.Mount, findMount(&pod.Spec.Containers[0], diskVolume).MountPath)
 	for i := range pod.Spec.InitContainers {
-		require.Nil(t, findMount(&pod.Spec.InitContainers[i], diskVolume))
+		if pod.Spec.InitContainers[i].Name == syncName {
+			require.True(t, findMount(&pod.Spec.InitContainers[i], diskVolume).ReadOnly)
+		} else {
+			require.Nil(t, findMount(&pod.Spec.InitContainers[i], diskVolume))
+		}
 	}
 	prior := inst.DeepCopy()
 	inst.Spec.Env[2].Value = "cccccccccccc4ccc8ccccccccccccccc"

@@ -77,3 +77,31 @@ func TestPrivateWritableLayer(t *testing.T) {
 		t.Fatal("followed a symlink in trusted layout")
 	}
 }
+
+func TestSystemDiskFlushDoesNotInitialize(t *testing.T) {
+	l := launchFixture()
+	l.Run, l.Unused = "cccccccccccc4ccc8ccccccccccccccc", true
+	dir := t.TempDir()
+	if Flush(dir, l) == nil {
+		t.Fatal("accepted uninitialized disk")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "system-v1")); !os.IsNotExist(err) {
+		t.Fatal("flush created the missing disk")
+	}
+	if _, err := Prepare(dir, l); err != nil {
+		t.Fatal(err)
+	}
+	l.Unused = false
+	if _, err := Prepare(t.TempDir(), l); err == nil {
+		t.Fatal("unused grant survived a new launch")
+	}
+	if os.Geteuid() == 0 {
+		if err := Flush(dir, l); err != nil {
+			t.Fatal(err)
+		}
+		l.ClaimUID = "new"
+		if Flush(dir, l) == nil {
+			t.Fatal("accepted a replacement")
+		}
+	}
+}

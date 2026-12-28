@@ -32,6 +32,8 @@ var personal = regexp.MustCompile("^gpustack-user-[1-9][0-9]*$")
 type Launch struct {
 	Disk
 	Run string
+	// Unused authorizes the pinned, never-scheduled claim to retry initialization.
+	Unused bool `json:"unused,omitempty"`
 }
 
 func (l Launch) Validate() error {
@@ -66,8 +68,36 @@ func CheckFilesystem(dir string, fixture bool) error {
 }
 
 // Prepare runs before runc installs any mounts or secrets. ReadWriteOncePod
-// must fence other nodes. Only the original run may populate an empty disk.
+// must fence other nodes. Only a first use may populate an empty disk.
 func Prepare(dir string, l Launch) (string, error) {
+	return prepare(dir, l, true)
+}
+
+// Flush verifies the existing layout and waits for pending filesystem writes.
+// A stop cannot create an absent layout or use an empty replacement volume.
+func Flush(dir string, l Launch) error {
+	if _, err := prepare(dir, l, false); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	if err = unix.Syncfs(int(d.Fd())); err != nil {
+		return err
+	}
+	var fs unix.Statfs_t
+	if err = unix.Fstatfs(int(d.Fd()), &fs); err != nil {
+		return err
+	}
+	if fs.Bavail == 0 || (fs.Files > 0 && fs.Ffree == 0) {
+		return unix.ENOSPC
+	}
+	return nil
+}
+
+func prepare(dir string, l Launch, initialize bool) (string, error) {
 	if err := l.Validate(); err != nil {
 		return "", err
 	}
@@ -106,7 +136,7 @@ func Prepare(dir string, l Launch) (string, error) {
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return "", e
 	}
-	if l.Run != l.Origin {
+	if !initialize || (l.Run != l.Origin && !l.Unused) {
 		return "", errors.New("missing original system disk on restart")
 	}
 	entries, err := d.ReadDir(-1)

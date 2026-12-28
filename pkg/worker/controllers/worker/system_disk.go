@@ -25,16 +25,36 @@ import (
 )
 
 const (
-	originEnv   = "GPUSTACK_SYSTEM_DISK_ORIGIN"
-	diskPin     = "gpustack.ai/system-disk-uid"
-	diskOwner   = "gpustack.ai/system-disk-owner"
-	diskOrigin  = "gpustack.ai/system-disk-origin"
-	diskStorage = "GPUSTACK_SYSTEM_DISK_STORAGE_CLASS"
-	diskRequest = "GPUSTACK_SYSTEM_DISK_REQUEST"
-	diskRuntime = "GPUSTACK_SYSTEM_DISK_RUNTIME"
-	diskGPU     = "GPUSTACK_SYSTEM_DISK_ACCELERATOR_RUNTIME"
-	diskVolume  = "private-system-disk"
+	originEnv     = "GPUSTACK_SYSTEM_DISK_ORIGIN"
+	diskPin       = "gpustack.ai/system-disk-uid"
+	diskOwner     = "gpustack.ai/system-disk-owner"
+	diskOrigin    = "gpustack.ai/system-disk-origin"
+	diskStorage   = "GPUSTACK_SYSTEM_DISK_STORAGE_CLASS"
+	diskRequest   = "GPUSTACK_SYSTEM_DISK_REQUEST"
+	diskRuntime   = "GPUSTACK_SYSTEM_DISK_RUNTIME"
+	diskGPU       = "GPUSTACK_SYSTEM_DISK_ACCELERATOR_RUNTIME"
+	diskVolume    = "private-system-disk"
+	diskUnused    = "gpustack.ai/unused-disk"
+	diskStopped   = "gpustack.ai/saved-run"
+	diskSyncImage = "GPUSTACK_SYSTEM_DISK_SYNC_IMAGE"
+	snapshotClass = "GPUSTACK_SYSTEM_DISK_SNAPSHOT_CLASS"
+	syncName      = "system-disk-sync"
 )
+
+func hasSystemDiskOrigin(inst *workercore.Instance) bool {
+	for _, e := range inst.Spec.Env {
+		if e.Name == originEnv {
+			return true
+		}
+	}
+	return false
+}
+
+func validSaveConfig() bool {
+	image, digest, found := strings.Cut(os.Getenv(diskSyncImage), "@sha256:")
+	return found && image != "" && len(digest) == 64 &&
+		strings.Trim(digest, "0123456789abcdef") == "" && len(validation.IsDNS1123Subdomain(os.Getenv(snapshotClass))) == 0
+}
 
 func diskIdentity(inst *workercore.Instance) (*systemdisk.Launch, error) {
 	values := map[string]string{}
@@ -95,7 +115,7 @@ func ValidateSystemDisk(inst *workercore.Instance) *field.Error {
 		runtimeName = os.Getenv(diskGPU)
 	}
 	request, err := resource.ParseQuantity(os.Getenv(diskRequest))
-	if err != nil || request.Sign() <= 0 || len(validation.IsDNS1123Subdomain(os.Getenv(diskStorage))) > 0 ||
+	if !validSaveConfig() || err != nil || request.Sign() <= 0 || len(validation.IsDNS1123Subdomain(os.Getenv(diskStorage))) > 0 ||
 		len(validation.IsDNS1123Subdomain(runtimeName)) > 0 {
 		return fail("private disk storage or runtime not configured")
 	}
@@ -165,6 +185,9 @@ func (r *InstanceReconciler) diskClaim(ctx context.Context,
 		return nil, errors.New("system disk ownership or storage changed")
 	}
 	if inst.Annotations[diskPin] == "" {
+		if launch.Run != launch.Origin {
+			return nil, errors.New("unverified original system disk")
+		}
 		if inst.Annotations == nil {
 			inst.Annotations = map[string]string{}
 		}
@@ -198,7 +221,31 @@ func (r *InstanceReconciler) attachSystemDisk(ctx context.Context, inst *workerc
 	if err != nil {
 		return fmt.Errorf("prepare private disk: %w", err)
 	}
+	if !validSaveConfig() {
+		return errors.New("private disk save configuration required")
+	}
+	if pvc.Status.Phase == core.ClaimBound || pvc.Spec.VolumeName != "" {
+		w := &modelArtifactWeights{}
+		if err = placeModelArtifactClaim(ctx, r.APIReader, pvc.Namespace, pvc.Name, 1, w); err != nil {
+			return err
+		}
+		if w.Blocked {
+			return errors.New(w.Message)
+		}
+		injectModelArtifactAffinity(pod, w.Affinity)
+	}
 	launch.ClaimUID = string(pvc.UID)
+	if inst.Annotations[diskStopped] != "" || inst.Annotations[diskUnused] == launch.ClaimUID+":unused" {
+		// Retire the last acknowledgement before creating another writer.
+		delete(inst.Annotations, diskStopped)
+		if inst.Annotations[diskUnused] == launch.ClaimUID+":unused" {
+			inst.Annotations[diskUnused] = launch.ClaimUID + ":" + launch.Run
+		}
+		if err = r.Client.Update(ctx, inst); err != nil {
+			return err
+		}
+	}
+	launch.Unused = inst.Annotations[diskUnused] == launch.ClaimUID+":"+launch.Run
 	descriptor, err := json.Marshal(launch)
 	if err != nil {
 		return err
@@ -210,6 +257,22 @@ func (r *InstanceReconciler) attachSystemDisk(ctx context.Context, inst *workerc
 	main := &pod.Spec.Containers[0]
 	main.VolumeMounts = append(main.VolumeMounts, core.VolumeMount{Name: diskVolume, MountPath: systemdisk.Mount})
 	main.Env = append(main.Env, core.EnvVar{Name: systemdisk.Descriptor, Value: string(descriptor)})
+	// Only this fixed helper can read the private layout. It runs outside the
+	// main container, without a service account token or access to the workspace.
+	pod.Spec.AutomountServiceAccountToken = ptr.To(false)
+	pod.Spec.ShareProcessNamespace = ptr.To(false)
+	pod.Spec.InitContainers = append(pod.Spec.InitContainers, core.Container{
+		Name: syncName, Image: os.Getenv(diskSyncImage), Command: []string{"/disk-sync", "wait"},
+		RestartPolicy: ptr.To(core.ContainerRestartPolicyAlways),
+		VolumeMounts:  []core.VolumeMount{{Name: diskVolume, MountPath: "/disk", ReadOnly: true}},
+		Env:           []core.EnvVar{{Name: "DISK_LAUNCH", Value: string(descriptor)}},
+		SecurityContext: &core.SecurityContext{
+			RunAsUser:                ptr.To[int64](0),
+			ReadOnlyRootFilesystem:   ptr.To(true),
+			AllowPrivilegeEscalation: ptr.To(false),
+			Capabilities:             &core.Capabilities{Drop: []core.Capability{"ALL"}},
+		},
+	})
 	return nil
 }
 

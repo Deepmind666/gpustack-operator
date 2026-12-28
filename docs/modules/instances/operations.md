@@ -37,6 +37,29 @@ is deleted or its `ClusterQueue` enters `HoldAndDrain`, the controller sets `spe
 automatically; setting `spec.inactive: true` on an `InstanceType` (`Hold`) blocks new admission
 without stopping running `Instance`s.
 
+For an enrolled private disk, stop requires a filesystem flush and a ready CSI snapshot before
+the controller deletes the running Pod. The controller checks the run, Pod UID, claim UID, volume
+handle, snapshot content binding and driver. A failed save keeps the Pod and earlier checkpoints
+and reports a retry in `status.phaseMessage`.
+
+Check capacity and storage connectivity before
+retrying. The controller retries automatically. A snapshot is a filesystem checkpoint. Applications
+must finish writing their own data before the user requests a stop.
+
+A first launch cancelled before scheduling can initialize only the original unused claim on retry.
+A bound private volume adds its required node affinity to the workspace placement constraints.
+Restart uses the original writable layer. Recovery from a checkpoint is an administrator operation.
+Deleting the Instance also removes its owned checkpoints.
+
+Before enrolling workloads, install the private runtime handler and the CSI snapshot controller.
+Configure `GPUSTACK_SYSTEM_DISK_SNAPSHOT_CLASS` with a matching driver and `Delete` policy.
+Pin `GPUSTACK_SYSTEM_DISK_SYNC_IMAGE` by digest to a build of `cmd/gpustack-disk-sync` with
+the binary at `/disk-sync`.
+
+The native sidecar mounts only the private disk, read-only. The worker
+needs access to Pod exec, snapshot creation, deletion, and snapshot and content reads. Verify
+these requirements with a disposable instance and a restore test before enabling enrollment.
+
 ### Step 2: Edit stopped workspace
 
 While `status.phase` is `Stopped`, you can edit *`spec.type`*, *`spec.image`*, *`spec.resources`*,
