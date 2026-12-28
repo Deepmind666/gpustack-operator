@@ -175,7 +175,7 @@ func run(args []string) error {
 	}
 	// The shim invokes this as a transparent proxy for a build-time fixed
 	// binary. Arguments are passed verbatim as argv, never through a shell.
-	// #nosec G204
+	// #nosec G204 G702 -- Only containerd supplies argv. The guest cannot choose the executable.
 	return syscall.Exec(runtimeBinary, append([]string{filepath.Base(runtimeBinary)}, args...), os.Environ())
 }
 
