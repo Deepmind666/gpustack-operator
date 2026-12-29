@@ -2,6 +2,7 @@ package materialize
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -23,8 +24,14 @@ func TestEnsureRematerializesABrokenReplica(t *testing.T) {
 	env.waitIdle(t, req.Hex)
 	require.True(t, env.store.IsPublished(req.Hex))
 
-	// Break the published replica by removing the tree directory.
+	// Break the published replica by removing the tree directory (unseal first).
 	tree := filepath.Join(env.store.PublishedTree(req.Hex))
+	_ = filepath.WalkDir(tree, func(p string, e fs.DirEntry, err error) error {
+		if err == nil && e.IsDir() {
+			_ = os.Chmod(p, 0755)
+		}
+		return nil
+	})
 	require.NoError(t, os.RemoveAll(tree))
 
 	// Ensure does not return Published for a broken replica.
@@ -61,8 +68,14 @@ func TestEnsureDoesNotServeABrokenReplicaAsHit(t *testing.T) {
 	// Record the hub request count before breaking.
 	before := len(env.hub.recorded())
 
-	// Break the published replica.
+	// Break the published replica (unseal first).
 	tree := filepath.Join(env.store.PublishedTree(req.Hex))
+	_ = filepath.WalkDir(tree, func(p string, e fs.DirEntry, err error) error {
+		if err == nil && e.IsDir() {
+			_ = os.Chmod(p, 0755)
+		}
+		return nil
+	})
 	require.NoError(t, os.RemoveAll(tree))
 
 	// Ensure starts a new attempt (not Published).
