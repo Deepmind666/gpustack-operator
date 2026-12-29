@@ -12,6 +12,20 @@ import (
 	"google.golang.org/grpc/codes"
 )
 
+// removeAllWritable removes a tree whose directories were sealed read-only. The plugin runs as root,
+// which may remove them anyway; making them writable first keeps the removal correct for a caller
+// that is not, the tests among them.
+func removeAllWritable(path string) error {
+	_ = filepath.WalkDir(path, func(p string, e fs.DirEntry, err error) error {
+		if err == nil && e.IsDir() {
+			_ = os.Chmod(p, 0755)
+		}
+		return nil
+	})
+
+	return os.RemoveAll(path)
+}
+
 // TestEnsureRematerializesABrokenReplica verifies that when a published tree's directory is broken
 // (marker exists but tree missing), Ensure does not return Published, and the next attempt
 // rematerializes the content from the hub.
