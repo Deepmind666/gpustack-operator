@@ -40,12 +40,6 @@ func TestEnsureRematerializesABrokenReplica(t *testing.T) {
 
 	// Break the published replica by removing the tree directory (unseal first).
 	tree := env.store.PublishedTree(req.Hex)
-	_ = filepath.WalkDir(tree, func(p string, e fs.DirEntry, err error) error {
-		if err == nil && e.IsDir() {
-			_ = os.Chmod(p, 0755)
-		}
-		return nil
-	})
 	require.NoError(t, removeAllWritable(tree))
 
 	// Ensure does not return Published for a broken replica.
@@ -84,12 +78,6 @@ func TestEnsureDoesNotServeABrokenReplicaAsHit(t *testing.T) {
 
 	// Break the published replica (unseal first).
 	tree := env.store.PublishedTree(req.Hex)
-	_ = filepath.WalkDir(tree, func(p string, e fs.DirEntry, err error) error {
-		if err == nil && e.IsDir() {
-			_ = os.Chmod(p, 0755)
-		}
-		return nil
-	})
 	require.NoError(t, removeAllWritable(tree))
 
 	// Ensure starts a new attempt (not Published).
