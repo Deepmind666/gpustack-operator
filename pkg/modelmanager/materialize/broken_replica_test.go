@@ -32,7 +32,7 @@ func TestEnsureRematerializesABrokenReplica(t *testing.T) {
 		}
 		return nil
 	})
-	require.NoError(t, os.RemoveAll(tree))
+	require.NoError(t, removeAllWritable(tree))
 
 	// Ensure does not return Published for a broken replica.
 	p := env.m.Ensure(context.Background(), req)
@@ -76,7 +76,7 @@ func TestEnsureDoesNotServeABrokenReplicaAsHit(t *testing.T) {
 		}
 		return nil
 	})
-	require.NoError(t, os.RemoveAll(tree))
+	require.NoError(t, removeAllWritable(tree))
 
 	// Ensure starts a new attempt (not Published).
 	p := env.m.Ensure(context.Background(), req)
