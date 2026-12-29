@@ -1,0 +1,78 @@
+package materialize
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+)
+
+// TestEnsureRematerializesABrokenReplica verifies that when a published tree's directory is broken
+// (marker exists but tree missing), Ensure does not return Published, and the next attempt
+// rematerializes the content from the hub.
+func TestEnsureRematerializesABrokenReplica(t *testing.T) {
+	env := newTestEnv(t, repoFiles())
+	req := env.request("owner/repo", "uid-a", "token-a")
+
+	// Materialize and publish.
+	env.m.Ensure(context.Background(), req)
+	env.waitIdle(t, req.Hex)
+	require.True(t, env.store.IsPublished(req.Hex))
+
+	// Break the published replica by removing the tree directory.
+	tree := filepath.Join(env.store.PublishedTree(req.Hex))
+	require.NoError(t, os.RemoveAll(tree))
+
+	// Ensure does not return Published for a broken replica.
+	p := env.m.Ensure(context.Background(), req)
+	assert.False(t, p.Published, "a broken replica is not reported as published")
+
+	// Wait for the rematerialization to complete.
+	env.waitIdle(t, req.Hex)
+
+	// The tree is republished.
+	require.True(t, env.store.IsPublished(req.Hex), "the broken replica was rematerialized")
+
+	// Verify the hub was contacted again (model body transferred).
+	recorded := env.hub.recorded()
+	assert.NotEmpty(t, recorded, "the hub was contacted for rematerialization")
+
+	// Verify the content is correct.
+	b, err := os.ReadFile(filepath.Join(env.store.PublishedTree(req.Hex), "sub", "model.safetensors"))
+	require.NoError(t, err)
+	assert.Equal(t, []byte("www"), b[:3], "the rematerialized content is from the hub")
+}
+
+// TestEnsureDoesNotServeABrokenReplicaAsHit verifies that Ensure starts a new attempt when it finds
+// a broken replica, rather than returning Published immediately.
+func TestEnsureDoesNotServeABrokenReplicaAsHit(t *testing.T) {
+	env := newTestEnv(t, repoFiles())
+	req := env.request("owner/repo", "uid-a", "token-a")
+
+	// Materialize and publish.
+	env.m.Ensure(context.Background(), req)
+	env.waitIdle(t, req.Hex)
+	require.True(t, env.store.IsPublished(req.Hex))
+
+	// Record the hub request count before breaking.
+	before := len(env.hub.recorded())
+
+	// Break the published replica.
+	tree := filepath.Join(env.store.PublishedTree(req.Hex))
+	require.NoError(t, os.RemoveAll(tree))
+
+	// Ensure starts a new attempt (not Published).
+	p := env.m.Ensure(context.Background(), req)
+	assert.False(t, p.Published)
+	assert.Equal(t, codes.Aborted, p.Code, "Ensure reports the attempt is running")
+
+	env.waitIdle(t, req.Hex)
+
+	// The hub was contacted again.
+	after := len(env.hub.recorded())
+	assert.Greater(t, after, before, "the hub was contacted for rematerialization")
+}
