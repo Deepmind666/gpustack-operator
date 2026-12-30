@@ -27,11 +27,12 @@ type Options struct {
 	ManagerOptions *manager.Options
 
 	// Node.
-	NodeName           string
-	KubeletDir         string
-	CacheRoot          string
+	NodeName   string
+	KubeletDir string
+	CacheRoot  string
+	CSISocket  string
+
 	SecondaryCacheRoot string
-	CSISocket          string
 	// ModelTransferStateRoot is the source broker's durable ledger root, read by the
 	// reporter to write the NodeModelStore's ModelTransfer status. The source runtime
 	// is a separate process; this is the only path through which its state

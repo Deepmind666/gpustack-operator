@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"golang.org/x/sys/unix"
+
 	"gpustack.ai/gpustack/pkg/modelartifact"
 	"gpustack.ai/gpustack/pkg/modelmanager/download"
 	"gpustack.ai/gpustack/pkg/utils/json"
@@ -17,15 +19,16 @@ import (
 // CopyPublishedReplica verifies a model tree against its published manifest and atomically
 // publishes a copy in a distinct cache store. The source and its references remain in place.
 // The caller owns the destination store and must coordinate other writers to the same root.
-func (s *Store) CopyPublishedReplica(ctx context.Context, hex string, dst *Store) (err error) {
+func (s *Store) CopyPublishedReplica(ctx context.Context, hex string, dst *Store) error {
+	return s.copyPublishedReplica(ctx, hex, dst, (*os.File).Sync)
+}
+
+func (s *Store) copyPublishedReplica(ctx context.Context, hex string, dst *Store, syncFile func(*os.File) error) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !hexDigestPattern.MatchString(hex) {
+	if dst == nil || !hexDigestPattern.MatchString(hex) {
 		return fs.ErrInvalid
-	}
-	if dst == nil {
-		return errors.New("destination cache store is required")
 	}
 	unlock, ok := dst.TryLockAttempt(hex)
 	if !ok {
@@ -33,11 +36,30 @@ func (s *Store) CopyPublishedReplica(ctx context.Context, hex string, dst *Store
 	}
 	defer unlock()
 
-	if _, err := os.Lstat(filepath.Dir(dst.PublishedTree(hex))); !errors.Is(err, fs.ErrNotExist) {
-		if err == nil {
-			return fs.ErrExist
-		}
+	if _, err := os.Lstat(filepath.Dir(dst.PublishedTree(hex))); err == nil {
+		return fs.ErrExist
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
+	}
+	// Pin just this generation against GC. Closing the descriptor releases the pin even on process exit.
+	generation, err := OpenDirNoFollow(filepath.Dir(s.PublishedTree(hex)))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = generation.Close() }()
+	if err := unix.Flock(int(generation.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		return err
+	}
+	current, err := os.Lstat(generation.Name())
+	if err != nil {
+		return err
+	}
+	pinned, err := generation.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(current, pinned) {
+		return fs.ErrNotExist
 	}
 	marker, err := s.ReadMarker(hex)
 	if err != nil {
@@ -50,30 +72,33 @@ func (s *Store) CopyPublishedReplica(ctx context.Context, hex string, dst *Store
 	if err != nil {
 		return err
 	}
-	srcTree, err := OpenDirNoFollow(s.PublishedTree(hex))
+	srcTree, err := OpenSubdirNoFollow(generation, treeDir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = srcTree.Close() }()
 
-	a, err := dst.NewAttempt(hex)
+	a, err := dst.newAttempt(hex, false)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		err = errors.Join(err, removeAllWritable(a.Dir()))
 	}()
-	// A restarted copy may inherit partial files. Only the verified manifest belongs in this copy.
-	tree := filepath.Join(a.Dir(), treeDir)
-	if err := removeAllWritable(tree); err != nil {
-		return err
-	}
-	if err := os.Mkdir(tree, workingDirMode); err != nil {
-		return err
-	}
 	for _, entry := range manifest.Entries {
-		if err := copyReplicaFile(ctx, srcTree, a, entry); err != nil {
+		if err := a.stageReplicaFile(ctx, srcTree, entry, syncFile); err != nil {
 			return fmt.Errorf("copy cache file %q: %w", entry.Path, err)
+		}
+	}
+	// Reopen the staged paths after all writers close, not just the descriptors we wrote.
+	staged, err := OpenDirNoFollow(filepath.Join(a.Dir(), treeDir))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = staged.Close() }()
+	for _, entry := range manifest.Entries {
+		if err := verifyReplicaFile(ctx, staged, entry, nil); err != nil {
+			return fmt.Errorf("verify staged file %q: %w", entry.Path, err)
 		}
 	}
 	if err := writeFileSync(filepath.Join(a.Dir(), "manifest.json"), raw); err != nil {
@@ -110,18 +135,7 @@ func (s *Store) replicaManifest(hex string, marker Marker) ([]byte, modelartifac
 	return raw, manifest, nil
 }
 
-func copyReplicaFile(ctx context.Context, src *os.File, a *Attempt, entry modelartifact.ManifestEntry) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	f, size, err := OpenRelRegularSingleLink(src, entry.Path)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = f.Close() }()
-	if size != entry.Size {
-		return fmt.Errorf("file size %d does not match manifest size %d", size, entry.Size)
-	}
+func (a *Attempt) stageReplicaFile(ctx context.Context, src *os.File, entry modelartifact.ManifestEntry, syncFile func(*os.File) error) error {
 	path, err := a.FilePath(entry.Path)
 	if err != nil {
 		return err
@@ -133,6 +147,25 @@ func copyReplicaFile(ctx context.Context, src *os.File, a *Attempt, entry modela
 	if err != nil {
 		return err
 	}
-	err = download.VerifyContent(ctx, io.TeeReader(io.LimitReader(f, size), out), entry.Digest, entry.Size)
+	err = verifyReplicaFile(ctx, src, entry, out)
+	if err == nil {
+		err = syncFile(out)
+	}
 	return errors.Join(err, out.Close())
+}
+
+func verifyReplicaFile(ctx context.Context, root *os.File, entry modelartifact.ManifestEntry, dst io.Writer) error {
+	f, size, err := OpenRelRegularSingleLink(root, entry.Path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	if size != entry.Size {
+		return fmt.Errorf("file size %d does not match manifest size %d", size, entry.Size)
+	}
+	r := io.LimitReader(f, size)
+	if dst != nil {
+		r = io.TeeReader(r, dst)
+	}
+	return download.VerifyContent(ctx, r, entry.Digest, entry.Size)
 }

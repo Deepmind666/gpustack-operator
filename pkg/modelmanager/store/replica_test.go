@@ -8,73 +8,98 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"gpustack.ai/gpustack/pkg/modelartifact"
+	"gpustack.ai/gpustack/pkg/modelmanager/download"
 	"gpustack.ai/gpustack/pkg/utils/json"
 	"gpustack.ai/gpustack/pkg/utils/stringx"
 )
 
 func TestCopyPublishedReplica(t *testing.T) {
+	const path, content = "weights/model.bin", "good"
+	manifest, err := modelartifact.NewManifest([]modelartifact.ManifestEntry{{
+		Path: path, Size: int64(len(content)), Digest: "sha256:" + stringx.SumBySHA256(content),
+	}})
+	require.NoError(t, err)
+	hex := HexOf(manifest.Digest)
+	listing, err := json.Marshal(map[string]any{"digest": manifest.Digest, "entries": manifest.Entries})
+	require.NoError(t, err)
+	publish := func(t *testing.T, original string) *Store {
+		t.Helper()
+		src := openTestStore(t)
+		a, err := src.NewAttempt(hex)
+		require.NoError(t, err)
+		writeAttemptFile(t, a, path, original)
+		require.NoError(t, writeFileSync(filepath.Join(a.Dir(), "manifest.json"), listing))
+		require.NoError(t, a.Publish(Marker{Digest: manifest.Digest, FileCount: manifest.FileCount, SizeBytes: manifest.SizeBytes}))
+		return src
+	}
+
+	src := publish(t, content)
+	t.Run("verified copy excludes stale files", func(t *testing.T) {
+		dst := openTestStore(t)
+		partial, err := dst.NewAttempt(hex)
+		require.NoError(t, err)
+		writeAttemptFile(t, partial, "stale.bin", "partial")
+		require.NoError(t, src.CopyPublishedReplica(t.Context(), hex, dst))
+		assert.True(t, dst.IsPublished(hex))
+		got, err := os.ReadFile(filepath.Join(dst.PublishedTree(hex), path))
+		require.NoError(t, err)
+		assert.Equal(t, content, string(got))
+		assert.NoFileExists(t, filepath.Join(dst.PublishedTree(hex), "stale.bin"))
+		assert.FileExists(t, dst.PublishedManifestPath(hex))
+		assert.ErrorIs(t, src.CopyPublishedReplica(t.Context(), hex, dst), os.ErrExist)
+	})
+	t.Run("same-size source corruption", func(t *testing.T) {
+		bad, dst := publish(t, "BAD!"), openTestStore(t)
+		err := bad.CopyPublishedReplica(t.Context(), hex, dst)
+		assert.Equal(t, download.ReasonIntegrityMismatch, download.ReasonOf(err))
+		assert.True(t, bad.IsPublished(hex))
+		assert.False(t, dst.IsPublished(hex))
+	})
+	collector, err := Open(src.Root())
+	require.NoError(t, err)
 	for _, tc := range []struct {
-		name     string
-		edit     func(t *testing.T, ctx context.Context, cancel context.CancelFunc, src, dst *Store, hex string)
-		wantCopy bool
+		name    string
+		fault   func(*os.File, context.CancelFunc) error
+		wantErr error
 	}{
-		{name: "verified content", wantCopy: true},
-		{name: "same-size corruption", edit: func(t *testing.T, _ context.Context, _ context.CancelFunc, src, _ *Store, hex string) {
-			p := filepath.Join(src.PublishedTree(hex), "weights", "model.bin")
-			require.NoError(t, os.Chmod(p, workingFileMode))
-			require.NoError(t, os.WriteFile(p, []byte("BAD!"), workingFileMode))
-		}},
-		{name: "canceled", edit: func(_ *testing.T, _ context.Context, cancel context.CancelFunc, _, _ *Store, _ string) {
+		{"same-size staged corruption", func(f *os.File, _ context.CancelFunc) error {
+			if err := f.Sync(); err != nil {
+				return err
+			}
+			return os.WriteFile(f.Name(), []byte("BAD!"), workingFileMode)
+		}, nil},
+		{"canceled during copy", func(f *os.File, cancel context.CancelFunc) error {
 			cancel()
-		}},
-		{name: "resumes without stale files", wantCopy: true, edit: func(t *testing.T, _ context.Context, _ context.CancelFunc, _, dst *Store, hex string) {
-			attempt, err := dst.NewAttempt(hex)
-			require.NoError(t, err)
-			writeAttemptFile(t, attempt, "stale.bin", "partial")
-		}},
-		{name: "destination write fails", edit: func(t *testing.T, _ context.Context, _ context.CancelFunc, _, dst *Store, hex string) {
-			require.NoError(t, os.WriteFile(filepath.Join(dst.Root(), partialDir, hex), nil, workingFileMode))
-		}},
+			return f.Sync()
+		}, context.Canceled},
+		{"no space at sync", func(*os.File, context.CancelFunc) error { return unix.ENOSPC }, unix.ENOSPC},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			src, dst := openTestStore(t), openTestStore(t)
-			const content = "good"
-			manifest, err := modelartifact.NewManifest([]modelartifact.ManifestEntry{{
-				Path: "weights/model.bin", Size: int64(len(content)), Digest: "sha256:" + stringx.SumBySHA256(content),
-			}})
-			require.NoError(t, err)
-			hex := HexOf(manifest.Digest)
-			attempt, err := src.NewAttempt(hex)
-			require.NoError(t, err)
-			writeAttemptFile(t, attempt, manifest.Entries[0].Path, content)
-			listing, err := json.Marshal(map[string]any{"digest": manifest.Digest, "entries": manifest.Entries})
-			require.NoError(t, err)
-			require.NoError(t, writeFileSync(filepath.Join(attempt.Dir(), "manifest.json"), listing))
-			require.NoError(t, attempt.Publish(Marker{Digest: manifest.Digest, FileCount: manifest.FileCount, SizeBytes: manifest.SizeBytes}))
-
+			dst := openTestStore(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			if tc.edit != nil {
-				tc.edit(t, ctx, cancel, src, dst, hex)
+			err := src.copyPublishedReplica(ctx, hex, dst, func(f *os.File) error {
+				removed, err := collector.RemoveUnreferenced(ctx, hex)
+				require.NoError(t, err)
+				require.False(t, removed)
+				return tc.fault(f, cancel)
+			})
+			if tc.wantErr == nil {
+				assert.Equal(t, download.ReasonIntegrityMismatch, download.ReasonOf(err))
+			} else {
+				assert.ErrorIs(t, err, tc.wantErr)
 			}
-			err = src.CopyPublishedReplica(ctx, hex, dst)
-			assert.True(t, src.IsPublished(hex))
-			if !tc.wantCopy {
-				require.Error(t, err)
-				assert.False(t, dst.IsPublished(hex))
-				return
-			}
-
-			require.NoError(t, err)
-			assert.True(t, dst.IsPublished(hex))
-			got, err := os.ReadFile(filepath.Join(dst.PublishedTree(hex), "weights", "model.bin"))
-			require.NoError(t, err)
-			assert.Equal(t, content, string(got))
-			assert.NoFileExists(t, filepath.Join(dst.PublishedTree(hex), "stale.bin"))
-			assert.FileExists(t, dst.PublishedManifestPath(hex))
-			assert.ErrorIs(t, src.CopyPublishedReplica(ctx, hex, dst), os.ErrExist)
+			assert.False(t, dst.IsPublished(hex))
 		})
 	}
+	require.True(t, src.IsPublished(hex))
+	got, err := os.ReadFile(filepath.Join(src.PublishedTree(hex), path))
+	require.NoError(t, err)
+	require.Equal(t, content, string(got))
+	removed, err := src.RemoveUnreferenced(t.Context(), hex)
+	require.NoError(t, err)
+	assert.True(t, removed, "the copy released its pin")
 }

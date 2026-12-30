@@ -147,18 +147,19 @@ func (m *Manager) Start(ctx context.Context) error {
 	cm.GetWebhookServer().Register(modelstore.KernelSourcesPath, kernelSourcesServer.Handler())
 
 	d := &driver.Driver{
-		Name:           modelstore.DriverName,
-		Version:        version.Get(),
-		NodeID:         m.NodeName,
-		KubeletDir:     m.KubeletDir,
-		Store:          m.Store,
+		Name:         modelstore.DriverName,
+		Version:      version.Get(),
+		NodeID:       m.NodeName,
+		KubeletDir:   m.KubeletDir,
+		Store:        m.Store,
+		Artifacts:    cm.GetCache(),
+		APIReader:    cm.GetAPIReader(),
+		Ready:        m.ready.Load,
+		Mounter:      driver.HostMounter{},
+		Materializer: materializer,
+		Events:       reporter,
+
 		SecondaryStore: m.SecondaryStore,
-		Artifacts:      cm.GetCache(),
-		APIReader:      cm.GetAPIReader(),
-		Ready:          m.ready.Load,
-		Mounter:        driver.HostMounter{},
-		Materializer:   materializer,
-		Events:         reporter,
 	}
 
 	gp := gox.GroupWithContextIn(ctx)

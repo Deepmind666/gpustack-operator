@@ -344,6 +344,9 @@ func TestNodePublishWaitsForTheCaches(t *testing.T) {
 func TestNodePublishMountsPublishedContent(t *testing.T) {
 	env := newTestEnv(t, testArtifact("team-a", "qwen", "uid-qwen", testDigest, true))
 	env.publish(t, testHex)
+	secondary := newTestEnv(t)
+	secondary.publish(t, testHex)
+	env.d.SecondaryStore = secondary.d.Store // Prefer the primary when both have the model.
 	target := env.target("uid-p")
 	req := publishRequest(target, kubeletVolumeContext(hints("qwen", "uid-qwen", testDigest), "team-a"))
 
@@ -364,79 +367,58 @@ func TestNodePublishMountsPublishedContent(t *testing.T) {
 }
 
 func TestNodePublishUsesSecondaryReplica(t *testing.T) {
-	for _, primaryHit := range []bool{false, true} {
-		name := "secondary hit"
-		if primaryHit {
-			name = "primary preferred"
-		}
-		t.Run(name, func(t *testing.T) {
-			ctx := t.Context()
-			env := newTestEnv(t, testArtifact("team-a", "qwen", "uid-qwen", testDigest, true))
-			secondary := newTestEnv(t)
-			secondary.publish(t, testHex)
-			env.d.SecondaryStore = secondary.d.Store
-			cache, other := env.d.SecondaryStore, env.d.Store
-			if primaryHit {
-				env.publish(t, testHex)
-				cache, other = other, cache
-			}
-
-			target := env.target("uid-p")
-			req := publishRequest(target, kubeletVolumeContext(hints("qwen", "uid-qwen", testDigest), "team-a"))
-			_, err := env.d.NodePublishVolume(ctx, req)
-			require.NoError(t, err)
-			require.Equal(t, cache.PublishedTree(testHex), env.mounter.mounted[target])
-			require.Empty(t, env.materializer.requests)
-
-			// Reopen the store and reconstruct the reference from what kubelet still has mounted.
-			reopened, err := store.Open(cache.Root())
-			require.NoError(t, err)
-			mounts := []store.Mount{{Device: "1:2", Root: cache.PublishedTree(testHex), MountPoint: target}}
-			rebuilt, err := reopened.Rebuild(ctx, mounts, "1:2")
-			require.NoError(t, err)
-			require.Len(t, rebuilt.Kept, 1)
-			if primaryHit {
-				env.d.Store = reopened
-			} else {
-				env.d.SecondaryStore = reopened
-			}
-			ref, found, err := other.ReadRef(req.GetVolumeId())
-			require.NoError(t, err)
-			require.False(t, found, "%#v", ref)
-			removed, err := reopened.RemoveUnreferenced(ctx, testHex)
-			require.NoError(t, err)
-			require.False(t, removed)
-
-			_, err = env.d.NodePublishVolume(ctx, req)
-			require.NoError(t, err)
-			require.Equal(t, 1, env.mounter.binds)
-			_, err = env.d.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{
-				VolumeId: req.GetVolumeId(), TargetPath: target,
-			})
-			require.NoError(t, err)
-			_, found, err = reopened.ReadRef(req.GetVolumeId())
-			require.NoError(t, err)
-			require.False(t, found)
-		})
-	}
-}
-
-func TestNodePublishReleasesSecondaryReferenceAfterBindFailure(t *testing.T) {
 	env := newTestEnv(t, testArtifact("team-a", "qwen", "uid-qwen", testDigest, true))
 	secondary := newTestEnv(t)
 	secondary.publish(t, testHex)
-	env.d.SecondaryStore = secondary.d.Store
-	env.mounter.bindErr = os.ErrPermission
+	cache := secondary.d.Store
+	env.d.SecondaryStore = cache
 	target := env.target("uid-p")
 	req := publishRequest(target, kubeletVolumeContext(hints("qwen", "uid-qwen", testDigest), "team-a"))
+	ctx := t.Context()
 
-	_, err := env.d.NodePublishVolume(t.Context(), req)
+	env.mounter.bindErr = os.ErrPermission
+	_, err := env.d.NodePublishVolume(ctx, req)
 	require.Equal(t, codes.Internal, status.Code(err))
-	_, found, err := secondary.d.Store.ReadRef(req.GetVolumeId())
+	_, found, err := cache.ReadRef(req.VolumeId)
 	require.NoError(t, err)
 	require.False(t, found)
-	require.True(t, secondary.d.Store.IsPublished(testHex))
+	require.True(t, cache.IsPublished(testHex))
+
+	// A failed rollback must keep the live bind pinned, even on an unrelated unpublish.
+	env.mounter.leaveWritable = true
+	_, err = env.d.NodePublishVolume(ctx, req)
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.Equal(t, cache.PublishedTree(testHex), env.mounter.mounted[target])
+	_, err = env.d.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: req.VolumeId, TargetPath: env.target("other")})
+	require.NoError(t, err)
+	removed, err := cache.RemoveUnreferenced(ctx, testHex)
+	require.NoError(t, err)
+	require.False(t, removed)
+
+	env.mounter.bindErr = nil
+	_, err = env.d.NodePublishVolume(ctx, req)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.NotContains(t, env.mounter.mounted, target)
+	_, err = env.d.NodePublishVolume(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, cache.PublishedTree(testHex), env.mounter.mounted[target])
 	require.Empty(t, env.materializer.requests)
+
+	env.d.SecondaryStore, err = store.Open(cache.Root())
+	require.NoError(t, err)
+	mounts := []store.Mount{{Device: "1:2", Root: cache.PublishedTree(testHex), MountPoint: target}}
+	rebuilt, err := env.d.SecondaryStore.Rebuild(ctx, mounts, "1:2")
+	require.NoError(t, err)
+	require.Len(t, rebuilt.Kept, 1)
+	env.publish(t, testHex) // A primary hit must not replace an existing secondary bind.
+	_, err = env.d.NodePublishVolume(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, 1, env.mounter.binds)
+	_, err = env.d.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: req.VolumeId, TargetPath: target})
+	require.NoError(t, err)
+	removed, err = cache.RemoveUnreferenced(ctx, testHex)
+	require.NoError(t, err)
+	require.True(t, removed)
 }
 
 func TestNodePublishClaimsTheTreeBeforeBinding(t *testing.T) {
@@ -495,7 +477,7 @@ func TestNodePublishRefusesAWritableMountLeftBehind(t *testing.T) {
 	env.mounter.bindErr, env.mounter.leaveWritable = errors.New("make the target read-only: busy"), true
 	_, err := env.d.NodePublishVolume(context.Background(), req)
 	assert.Equal(t, codes.Internal, status.Code(err))
-	assert.False(t, refFound(), "the failed mount's reference is dropped")
+	assert.True(t, refFound(), "the surviving writable bind still needs its reference")
 
 	env.mounter.bindErr, env.mounter.leaveWritable = nil, false
 	_, err = env.d.NodePublishVolume(context.Background(), req)

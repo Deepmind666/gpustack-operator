@@ -32,6 +32,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"gpustack.ai/gpustack/pkg/utils/json"
 )
 
@@ -318,6 +320,18 @@ func (s *Store) trashUnreferenced(ctx context.Context, hex string) (string, erro
 		return "", nil
 	}
 
+	// A long copy must not hold the global claims lock. Skip an active generation without waiting.
+	generation, err := OpenDirNoFollow(filepath.Dir(s.PublishedTree(hex)))
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = generation.Close() }()
+	if err := unix.Flock(int(generation.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return "", nil
+		}
+		return "", err
+	}
 	return s.trashPublished(hex)
 }
 
@@ -430,6 +444,11 @@ type Attempt struct {
 // recent one is carried into the new attempt's directory, so a download resumes rather than
 // restarts; it is renamed, never copied, and the caller has made sure no earlier attempt is running.
 func (s *Store) NewAttempt(hex string) (*Attempt, error) {
+	return s.newAttempt(hex, true)
+}
+
+// Replica copies start fresh, leaving unrelated partial downloads for the collector.
+func (s *Store) newAttempt(hex string, resume bool) (*Attempt, error) {
 	if !hexDigestPattern.MatchString(hex) {
 		return nil, fmt.Errorf("digest %q is not 64 hexadecimal digits", hex)
 	}
@@ -447,7 +466,7 @@ func (s *Store) NewAttempt(hex string) (*Attempt, error) {
 
 	a := &Attempt{store: s, Hex: hex, Number: number}
 	dir := s.attemptDir(hex, number)
-	if previous > 0 {
+	if resume && previous > 0 {
 		if err := os.Rename(s.attemptDir(hex, previous), dir); err != nil {
 			return nil, err
 		}

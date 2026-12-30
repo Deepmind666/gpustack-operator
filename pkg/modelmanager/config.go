@@ -22,11 +22,12 @@ type Config struct {
 	ServerConfig  *webserver.Config
 	ManagerConfig *manager.Config
 
-	NodeName           string
-	KubeletDir         string
-	CacheRoot          string
+	NodeName   string
+	KubeletDir string
+	CacheRoot  string
+	CSISocket  string
+
 	SecondaryCacheRoot string
-	CSISocket          string
 	// ModelTransferStateRoot is the source broker's ledger root the reporter reads.
 	ModelTransferStateRoot string
 

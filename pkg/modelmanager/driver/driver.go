@@ -317,7 +317,7 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 				return nil, recordReferenceError(err)
 			}
 			if found {
-				if ref.TargetPath != target || ref.Hex != hex || artifactKind != modelstore.ArtifactKindModel {
+				if ref.VolumeID != req.GetVolumeId() || ref.TargetPath != target || ref.Hex != hex || artifactKind != modelstore.ArtifactKindModel {
 					return nil, status.Error(codes.FailedPrecondition, "the target does not match its secondary cache reference")
 				}
 				cache = d.SecondaryStore
@@ -348,6 +348,9 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 		}
 		if err := d.Mounter.Unmount(target); err != nil {
 			return nil, status.Errorf(codes.Internal, "the target is mounted writable and cannot be unmounted: %v", err)
+		}
+		if r, ok, err := cache.ReadRef(req.GetVolumeId()); err == nil && ok && r.TargetPath == target && r.VolumeID == req.GetVolumeId() {
+			d.dropRef(cache, r)
 		}
 		return nil, status.Error(codes.Unavailable, "the target was mounted writable and is unmounted; the next call mounts it read-only")
 	}
@@ -411,7 +414,10 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 		return nil, status.Errorf(codes.Internal, "create the target: %v", err)
 	}
 	if err := d.Mounter.BindReadOnly(cache.PublishedTree(hex), target); err != nil {
-		d.dropRef(cache, ref)
+		// A failed read-only remount can leave a live bind if the rollback also fails.
+		if live, checkErr := d.Mounter.IsMountPoint(target); checkErr == nil && !live {
+			d.dropRef(cache, ref)
+		}
 		return nil, status.Errorf(codes.Internal, "mount: %v", err)
 	}
 	metrics.Mounts.WithLabelValues(result).Inc()
@@ -476,13 +482,16 @@ func (d *Driver) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpublishVo
 		}
 		ref, found, err := cache.ReadRef(req.GetVolumeId())
 		if err != nil {
-			klog.ErrorS(err, "read the reference", "volumeID", req.GetVolumeId())
+			return nil, recordReferenceError(err)
+		}
+		if !found || ref.VolumeID != req.GetVolumeId() || ref.TargetPath != target {
+			continue
 		}
 		if err := cache.RemoveRef(req.GetVolumeId()); err != nil {
-			klog.ErrorS(err, "remove the reference", "volumeID", req.GetVolumeId())
+			return nil, recordReferenceError(err)
 		}
 		// A reference is a use that ended even when the mount was lost before this call.
-		if found && d.Events != nil {
+		if d.Events != nil {
 			d.Events.Unmounted(ref.Hex)
 		}
 	}

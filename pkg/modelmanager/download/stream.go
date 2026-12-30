@@ -1,10 +1,6 @@
 package download
 
-import (
-	"context"
-	"io"
-	"os"
-)
+import "os"
 
 // The streaming surface a non-hub fetcher shares with the hub downloader's own in-stream
 // hashing: bytes are hashed in byte order as they arrive, the hash state is checkpointed at byte
@@ -97,28 +93,4 @@ func (s *StreamHasher) Verify(dest string) error {
 	}
 
 	return s.v.saveCheckpoint(s.checkpointPath)
-}
-
-// VerifyContent reads a file stream and checks its size and digest against the manifest.
-func VerifyContent(ctx context.Context, r io.Reader, digest string, size int64) error {
-	v, err := newVerifier(digest, size)
-	if err != nil {
-		return err
-	}
-	buf := make([]byte, 128*1024)
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		n, readErr := r.Read(buf)
-		if _, err := v.Write(buf[:n]); err != nil {
-			return err
-		}
-		if readErr == io.EOF {
-			return v.check("cache replica")
-		}
-		if readErr != nil {
-			return readErr
-		}
-	}
 }
