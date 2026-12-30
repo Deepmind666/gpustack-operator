@@ -198,9 +198,9 @@ func modelPlacementImagePreference(ctx context.Context, cli ctrlcli.Reader, refe
 // the object does not say when it went stale: a node the plugin left keeps its object and a Ready
 // condition that stops changing, while kubelet drops the driver from CSINode.
 //
-// A Downloading node with valid progress gets a lower weight based on its optimistic wait
-// (missing bytes divided by the configured rate limit). The limit can overstate throughput.
-// Nodes without valid inputs get no score.
+// A Downloading node gets a lower weight only after the plugin applies the current spec and
+// reports partial progress. Missing bytes divided by the node-wide rate limit gives an optimistic
+// wait, not a measurement of the download's throughput.
 //
 // The values are the nodes' kubernetes.io/hostname labels, not their names: TAS keys its nodes by that
 // label, and some providers set it to something other than the Node's name.
@@ -226,6 +226,9 @@ func modelPlacementPreference(ctx context.Context, cli ctrlcli.Reader, digest st
 		})
 		ready := j >= 0
 		if !ready {
+			if nms.Generation <= 0 || nms.Status.ObservedGeneration != nms.Generation {
+				continue
+			}
 			j = slices.IndexFunc(nms.Status.Models, func(m workercore.NodeModelStoreModel) bool {
 				return m.Digest == digest && m.State == workercore.NodeModelStoreModelStateDownloading
 			})
@@ -235,7 +238,8 @@ func modelPlacementPreference(ctx context.Context, cli ctrlcli.Reader, digest st
 		}
 		model := nms.Status.Models[j]
 		rate := nms.Spec.Download.BytesPerSecond
-		if !ready && (model.DownloadedBytes < 0 || model.DownloadedBytes >= model.SizeBytes || rate <= 0) {
+		// Zero is indistinguishable from an omitted progress report.
+		if !ready && (model.DownloadedBytes <= 0 || model.DownloadedBytes >= model.SizeBytes || rate <= 0) {
 			continue
 		}
 
