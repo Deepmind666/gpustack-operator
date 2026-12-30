@@ -131,11 +131,11 @@ func (d *Driver) publishModelTransferVolume(ctx context.Context, req *csi.NodePu
 	if d.Store.IsPublished(hex) {
 		marker, merr := d.Store.ReadMarker(hex)
 		if merr != nil {
-			d.dropRef(d.Store, ref)
+			d.dropRef(ref)
 			return nil, status.Errorf(codes.Internal, "read the published marker: %v", merr)
 		}
 		if rule, msg := authorizeMarkerKind(modelstore.ArtifactKindModel, namespace, attrs, marker); rule != "" {
-			d.dropRef(d.Store, ref)
+			d.dropRef(ref)
 			metrics.Mounts.WithLabelValues(metrics.MountDenied).Inc()
 			klog.V(2).InfoS("model-transfer metadata mount refused", "rule", rule,
 				"pod", namespace+"/"+vc[attrPodName], "volumeID", req.GetVolumeId())
@@ -152,17 +152,17 @@ func (d *Driver) publishModelTransferVolume(ctx context.Context, req *csi.NodePu
 		viewDir, err = d.fetchModelTransferMetadata(ctx, req, attrs.Digest, required)
 	}
 	if err != nil {
-		d.dropRef(d.Store, ref)
+		d.dropRef(ref)
 		metrics.Mounts.WithLabelValues(metrics.MountDenied).Inc()
 		return nil, d.refuseViewError(err)
 	}
 
 	if err := os.MkdirAll(target, 0o750); err != nil {
-		d.dropRef(d.Store, ref)
+		d.dropRef(ref)
 		return nil, status.Errorf(codes.Internal, "create the target: %v", err)
 	}
 	if err := d.Mounter.BindReadOnly(viewDir, target); err != nil {
-		d.dropRef(d.Store, ref)
+		d.dropRef(ref)
 		return nil, status.Errorf(codes.Internal, "mount: %v", err)
 	}
 	metrics.Mounts.WithLabelValues(metrics.MountHit).Inc()

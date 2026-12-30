@@ -75,22 +75,16 @@ func VerifyContent(ctx context.Context, r io.Reader, digest string, size int64) 
 	if err != nil {
 		return err
 	}
-	buf := make([]byte, 128*1024)
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		n, readErr := r.Read(buf)
-		if _, err := v.Write(buf[:n]); err != nil {
-			return err
-		}
-		if readErr == io.EOF {
+	for ctx.Err() == nil {
+		_, err := io.CopyN(v, r, 1<<20)
+		if err == io.EOF {
 			return v.check("cache replica")
 		}
-		if readErr != nil {
-			return readErr
+		if err != nil {
+			return err
 		}
 	}
+	return ctx.Err()
 }
 
 // ResumableOffset is what a download of a file at dest with its checkpoint at path carries over

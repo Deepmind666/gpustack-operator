@@ -22,8 +22,11 @@ import (
 	gpustack "gpustack.ai/gpustack/api/v1"
 	workercore "gpustack.ai/gpustack/api/worker/v1alpha1"
 	"gpustack.ai/gpustack/pkg/kubeclients/kubernetes/scheme"
+	"gpustack.ai/gpustack/pkg/modelartifact"
 	"gpustack.ai/gpustack/pkg/modelmanager/store"
 	"gpustack.ai/gpustack/pkg/modelstore"
+	"gpustack.ai/gpustack/pkg/utils/json"
+	"gpustack.ai/gpustack/pkg/utils/stringx"
 )
 
 var (
@@ -154,6 +157,11 @@ func newTestEnv(t *testing.T, objs ...ctrlcli.Object) *testEnv {
 		Mounter:      e.mounter,
 		Materializer: e.materializer,
 		Events:       e.events,
+	}
+	e.d.statMount = func(target string) (os.FileInfo, error) {
+		e.mounter.mu.Lock()
+		defer e.mounter.mu.Unlock()
+		return os.Stat(e.mounter.mounted[target])
 	}
 	return e
 }
@@ -367,31 +375,42 @@ func TestNodePublishMountsPublishedContent(t *testing.T) {
 }
 
 func TestNodePublishUsesSecondaryReplica(t *testing.T) {
-	env := newTestEnv(t, testArtifact("team-a", "qwen", "uid-qwen", testDigest, true))
-	secondary := newTestEnv(t)
-	secondary.publish(t, testHex)
-	cache := secondary.d.Store
+	model, err := modelartifact.NewManifest([]modelartifact.ManifestEntry{{
+		Path: "weight", Size: 4, Digest: "sha256:" + stringx.SumBySHA256("good"),
+	}})
+	require.NoError(t, err)
+	hex := store.HexOf(model.Digest)
+	env := newTestEnv(t, testArtifact("team-a", "qwen", "uid-qwen", model.Digest, true))
+	cache := newTestEnv(t).d.Store
+	a, err := env.d.Store.NewAttempt(hex)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(a.Dir(), "tree", "weight"), []byte("good"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(a.Dir(), "manifest.json"), json.MustMarshal(model), 0o600))
+	require.NoError(t, a.Publish(store.Marker{Digest: model.Digest, SizeBytes: 4, FileCount: 1}))
+	require.NoError(t, env.d.Store.CopyPublishedReplica(t.Context(), hex, cache))
+	primary := env.d.Store.PublishedTree(hex)
+	require.NoError(t, os.Rename(primary, primary+".missing"))
 	env.d.SecondaryStore = cache
 	target := env.target("uid-p")
-	req := publishRequest(target, kubeletVolumeContext(hints("qwen", "uid-qwen", testDigest), "team-a"))
+	req := publishRequest(target, kubeletVolumeContext(hints("qwen", "uid-qwen", model.Digest), "team-a"))
 	ctx := t.Context()
 
 	env.mounter.bindErr = os.ErrPermission
-	_, err := env.d.NodePublishVolume(ctx, req)
+	_, err = env.d.NodePublishVolume(ctx, req)
 	require.Equal(t, codes.Internal, status.Code(err))
 	_, found, err := cache.ReadRef(req.VolumeId)
 	require.NoError(t, err)
 	require.False(t, found)
-	require.True(t, cache.IsPublished(testHex))
+	require.True(t, cache.IsPublished(hex))
 
 	// A failed rollback must keep the live bind pinned, even on an unrelated unpublish.
 	env.mounter.leaveWritable = true
 	_, err = env.d.NodePublishVolume(ctx, req)
 	require.Equal(t, codes.Internal, status.Code(err))
-	require.Equal(t, cache.PublishedTree(testHex), env.mounter.mounted[target])
+	require.Equal(t, cache.PublishedTree(hex), env.mounter.mounted[target])
 	_, err = env.d.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: req.VolumeId, TargetPath: env.target("other")})
 	require.NoError(t, err)
-	removed, err := cache.RemoveUnreferenced(ctx, testHex)
+	removed, err := cache.RemoveUnreferenced(ctx, hex)
 	require.NoError(t, err)
 	require.False(t, removed)
 
@@ -401,22 +420,40 @@ func TestNodePublishUsesSecondaryReplica(t *testing.T) {
 	require.NotContains(t, env.mounter.mounted, target)
 	_, err = env.d.NodePublishVolume(ctx, req)
 	require.NoError(t, err)
-	require.Equal(t, cache.PublishedTree(testHex), env.mounter.mounted[target])
+	require.Equal(t, cache.PublishedTree(hex), env.mounter.mounted[target])
 	require.Empty(t, env.materializer.requests)
 
 	env.d.SecondaryStore, err = store.Open(cache.Root())
 	require.NoError(t, err)
-	mounts := []store.Mount{{Device: "1:2", Root: cache.PublishedTree(testHex), MountPoint: target}}
+	mounts := []store.Mount{{Device: "1:2", Root: cache.PublishedTree(hex), MountPoint: target}}
 	rebuilt, err := env.d.SecondaryStore.Rebuild(ctx, mounts, "1:2")
 	require.NoError(t, err)
 	require.Len(t, rebuilt.Kept, 1)
-	env.publish(t, testHex) // A primary hit must not replace an existing secondary bind.
+	// Even with a restored primary and no ledger entry, the live secondary bind wins.
+	require.NoError(t, os.Rename(primary+".missing", primary))
+	require.NoError(t, cache.RemoveRef(req.VolumeId))
 	_, err = env.d.NodePublishVolume(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, 1, env.mounter.binds)
+	removed, err = cache.RemoveUnreferenced(ctx, hex)
+	require.NoError(t, err)
+	require.False(t, removed)
 	_, err = env.d.NodeUnpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{VolumeId: req.VolumeId, TargetPath: target})
 	require.NoError(t, err)
-	removed, err = cache.RemoveUnreferenced(ctx, testHex)
+	_, found, err = cache.ReadRef(req.VolumeId)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	require.NoError(t, os.Rename(primary, primary+".missing"))
+	file := filepath.Join(cache.PublishedTree(hex), "weight")
+	require.NoError(t, os.Chmod(file, 0o600))
+	require.NoError(t, os.WriteFile(file, []byte("BAD!"), 0o600))
+	require.NoError(t, os.Chmod(file, 0o444))
+	_, err = env.d.NodePublishVolume(ctx, req)
+	require.Equal(t, codes.Internal, status.Code(err))
+	require.Empty(t, env.mounter.mounted)
+	require.Empty(t, env.materializer.requests)
+	removed, err = cache.RemoveUnreferenced(ctx, hex)
 	require.NoError(t, err)
 	require.True(t, removed)
 }
