@@ -18,7 +18,7 @@ import (
 func removeAllWritable(path string) error {
 	_ = filepath.WalkDir(path, func(p string, e fs.DirEntry, err error) error {
 		if err == nil && e.IsDir() {
-			_ = os.Chmod(p, 0755) //nolint:gosec // test helper unsealing directories for removal
+			_ = os.Chmod(p, 0o755) //nolint:gosec // test helper unsealing directories for removal
 		}
 		return nil
 	})
