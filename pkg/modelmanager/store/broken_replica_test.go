@@ -10,9 +10,12 @@ import (
 )
 
 // breakPublishedTree removes the tree directory from a published replica, leaving only the marker.
+// The parent is unsealed first because deleting a child requires write permission on its directory.
 func breakPublishedTree(t *testing.T, s *Store, hex string) {
 	t.Helper()
-	tree := filepath.Join(s.Root(), publishedDir, hex, treeDir)
+	published := filepath.Join(s.Root(), publishedDir, hex)
+	require.NoError(t, os.Chmod(published, workingDirMode)) //nolint:gosec // test helper unsealing the replica parent
+	tree := filepath.Join(published, treeDir)
 	require.NoError(t, removeAllWritable(tree))
 }
 

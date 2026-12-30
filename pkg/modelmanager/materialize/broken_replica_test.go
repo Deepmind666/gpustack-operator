@@ -10,11 +10,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
+
+	"gpustack.ai/gpustack/pkg/modelmanager/store"
 )
 
 // removeAllWritable removes a tree whose directories were sealed read-only. The plugin runs as root,
-// which may remove them anyway; making them writable first keeps the removal correct for a caller
-// that is not, the tests among them.
+// which may remove them anyway; making every directory writable first keeps the removal correct for
+// a caller that is not, the tests among them.
 func removeAllWritable(path string) error {
 	_ = filepath.WalkDir(path, func(p string, e fs.DirEntry, err error) error {
 		if err == nil && e.IsDir() {
@@ -24,6 +26,16 @@ func removeAllWritable(path string) error {
 	})
 
 	return os.RemoveAll(path)
+}
+
+// breakPublishedReplica removes the tree directory while leaving its marker in place. The parent is
+// also unsealed because deleting a child requires write permission on that directory.
+func breakPublishedReplica(t *testing.T, s *store.Store, hex string) {
+	t.Helper()
+	published := filepath.Join(s.Root(), "published", hex)
+	require.NoError(t, os.Chmod(published, 0o755)) //nolint:gosec // test helper unsealing the replica parent
+	tree := s.PublishedTree(hex)
+	require.NoError(t, removeAllWritable(tree))
 }
 
 // TestEnsureRematerializesABrokenReplica verifies that when a published tree's directory is broken
@@ -38,9 +50,8 @@ func TestEnsureRematerializesABrokenReplica(t *testing.T) {
 	env.waitIdle(t, req.Hex)
 	require.True(t, env.store.IsPublished(req.Hex))
 
-	// Break the published replica by removing the tree directory (unseal first).
-	tree := env.store.PublishedTree(req.Hex)
-	require.NoError(t, removeAllWritable(tree))
+	// Break the published replica by removing its tree directory.
+	breakPublishedReplica(t, env.store, req.Hex)
 
 	// Ensure does not return Published for a broken replica.
 	p := env.m.Ensure(context.Background(), req)
@@ -76,9 +87,8 @@ func TestEnsureDoesNotServeABrokenReplicaAsHit(t *testing.T) {
 	// Record the hub request count before breaking.
 	before := len(env.hub.recorded())
 
-	// Break the published replica (unseal first).
-	tree := env.store.PublishedTree(req.Hex)
-	require.NoError(t, removeAllWritable(tree))
+	// Break the published replica by removing its tree directory.
+	breakPublishedReplica(t, env.store, req.Hex)
 
 	// Ensure starts a new attempt (not Published).
 	p := env.m.Ensure(context.Background(), req)
