@@ -658,6 +658,44 @@ func (s *Store) VerifyReplica(ctx context.Context, hex string, marker Marker) er
 	return verifyReplicaTree(ctx, filepath.Dir(s.PublishedTree(hex)), hex, marker, nil, nil)
 }
 
+// WithVerifiedReplica keeps a verified model generation pinned while use runs.
+// The published directory must be synced before use can release another replica.
+func (s *Store) WithVerifiedReplica(ctx context.Context, hex string, use func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !hexDigestPattern.MatchString(hex) {
+		return fs.ErrInvalid
+	}
+	dir, err := OpenDirNoFollow(filepath.Dir(s.PublishedTree(hex)))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	if err := unix.Flock(int(dir.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		return err
+	}
+	pinned, err := dir.Stat()
+	if err != nil || !sameDirectory(dir.Name(), pinned) {
+		return fs.ErrNotExist
+	}
+	marker, err := s.ReadMarker(hex)
+	if err != nil {
+		return err
+	}
+	if err := s.VerifyReplica(ctx, hex, marker); err != nil {
+		return err
+	}
+	if err := syncDir(filepath.Join(s.root, publishedDir)); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	return use()
+}
+
 // An optional destination receives the bytes as they are verified.
 func verifyReplicaTree(ctx context.Context, dir, hex string, marker Marker, dst *Attempt, syncFile func(*os.File) error) error {
 	root, err := OpenDirNoFollow(filepath.Join(dir, treeDir))

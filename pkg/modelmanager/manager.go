@@ -164,6 +164,24 @@ func (m *Manager) Start(ctx context.Context) error {
 	if err := m.rebuild(ctx, d); err != nil {
 		return fmt.Errorf("rebuild references: %w", err)
 	}
+	if d.SecondaryStore != nil {
+		root := d.SecondaryStore.Root()
+		device, err := store.Device(root)
+		if err != nil {
+			return err
+		}
+		collector.Secondary = d.SecondaryStore
+		collector.SecondaryUsage = func() (gc.Usage, error) {
+			current, err := store.Device(root)
+			if err != nil {
+				return gc.Usage{}, err
+			}
+			if current != device {
+				return gc.Usage{}, fmt.Errorf("secondary cache filesystem changed")
+			}
+			return gc.Statfs(root)
+		}
+	}
 
 	gp := gox.GroupWithContextIn(ctx)
 	gp.Go(func(ctx context.Context) error {
