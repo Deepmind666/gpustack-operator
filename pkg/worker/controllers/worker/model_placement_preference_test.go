@@ -26,9 +26,10 @@ import (
 // condition at ready.
 func placementStore(node string, state workercore.NodeModelStoreModelState, ready meta.ConditionStatus) *workercore.NodeModelStore {
 	nms := &workercore.NodeModelStore{
-		ObjectMeta: meta.ObjectMeta{Name: node},
+		ObjectMeta: meta.ObjectMeta{Name: node, Generation: 1},
 		Status: workercore.NodeModelStoreStatus{
-			Models: []workercore.NodeModelStoreModel{{Digest: testArtifactDigest, State: state}},
+			ObservedGeneration: 1,
+			Models:             []workercore.NodeModelStoreModel{{Digest: testArtifactDigest, State: state}},
 		},
 	}
 	if ready != "" {
@@ -156,7 +157,7 @@ func TestModelPlacementPreferenceCandidates(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			cli := newModelDeploymentClient(c.objs...)
 
-			terms := modelPlacementPreference(context.Background(), cli, testArtifactDigest)
+			terms := modelPlacementPreference(context.Background(), cli, testArtifactDigest, 0, &placementRates{})
 			if c.want == nil {
 				assert.Empty(t, terms, "no candidate adds no term")
 				return
@@ -206,7 +207,9 @@ func TestModelPlacementPreferenceOrderAndCap(t *testing.T) {
 			})
 		}
 
-		assert.Equal(t, want, modelPlacementHostnames(candidates), "seed %d", seed)
+		terms := modelPlacementTerms(candidates)
+		require.Len(t, terms, 1)
+		assert.Equal(t, want, terms[0].Preference.MatchExpressions[0].Values, "seed %d", seed)
 	}
 }
 
@@ -293,7 +296,7 @@ func TestModelPlacementPreferenceResolve(t *testing.T) {
 
 			w, err := resolveModelArtifactWeights(context.Background(), cli, "team-a", "qwen", 1, c.nodeOnly, nil)
 			require.NoError(t, err)
-			terms := w.placementPreference(context.Background(), cli)
+			terms := w.placementPreference(context.Background(), cli, &placementRates{})
 			if !c.want {
 				assert.Empty(t, terms)
 				return

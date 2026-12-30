@@ -197,6 +197,6 @@ func TestModelPlacementImagePreference(t *testing.T) {
 			Delivery: workercore.ModelDeploymentModelDeliveryPVC, ClaimName: "models",
 		}}
 		assert.Empty(t, pvc.placementPreference(context.Background(),
-			ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).Build()))
+			ctrlfake.NewClientBuilder().WithScheme(scheme.Scheme).Build(), &placementRates{}))
 	})
 }

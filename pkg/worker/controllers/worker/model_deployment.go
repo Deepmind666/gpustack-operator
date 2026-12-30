@@ -71,6 +71,7 @@ import (
 // degenerate every rollout into recreate-everything. The admission chain keys on Pods, and a plain
 // Pod is a first-class citizen of it.
 type ModelDeploymentReconciler struct {
+	placement placementRates
 	Client    ctrlcli.Client
 	APIReader ctrlcli.Reader
 	Recorder  ctrlrecord.EventRecorder
@@ -1368,14 +1369,14 @@ func (r *ModelDeploymentReconciler) convergeModelDeployment(
 	var preference []*core.PreferredSchedulingTerm
 	for _, ordinals := range createOrdinals {
 		if len(ordinals) > 0 {
-			preference = weights.placementPreference(ctx, r.Client)
+			preference = weights.placementPreference(ctx, r.Client, &r.placement)
 			break
 		}
 	}
 	if len(preference) == 0 {
 		for _, created := range partialCreates {
 			if len(created) > 0 {
-				preference = weights.placementPreference(ctx, r.Client)
+				preference = weights.placementPreference(ctx, r.Client, &r.placement)
 				break
 			}
 		}
@@ -3532,6 +3533,7 @@ func (r *ModelDeploymentReconciler) SetupController(ctx context.Context, opts co
 
 	return ctrl.NewControllerManagedBy(opts.Manager).
 		Named("modeldeployment").
+		Watches(&workercore.NodeModelStore{}, r.placement.handler(time.Now)).
 		For(
 			&workercore.ModelDeployment{},
 			ctrlbuilder.WithPredicates(
@@ -3549,6 +3551,7 @@ func (r *ModelDeploymentReconciler) SetupController(ctx context.Context, opts co
 			&core.Pod{},
 			ctrlbuilder.WithPredicates(
 				ctrlpredicate.NewPredicateFuncs(modelDeploymentOwnedResource),
+				placementBinding(ctrllog.Log),
 			),
 		).
 		Owns(
