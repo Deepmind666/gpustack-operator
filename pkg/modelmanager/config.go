@@ -22,10 +22,11 @@ type Config struct {
 	ServerConfig  *webserver.Config
 	ManagerConfig *manager.Config
 
-	NodeName   string
-	KubeletDir string
-	CacheRoot  string
-	CSISocket  string
+	NodeName           string
+	KubeletDir         string
+	CacheRoot          string
+	SecondaryCacheRoot string
+	CSISocket          string
 	// ModelTransferStateRoot is the source broker's ledger root the reporter reads.
 	ModelTransferStateRoot string
 
@@ -63,9 +64,29 @@ func (c *Config) Apply(ctx context.Context) (*Manager, error) {
 		return nil, fmt.Errorf("open the cache root %s: %w", c.CacheRoot, err)
 	}
 
+	var secondary *store.Store
+	if c.SecondaryCacheRoot != "" {
+		primaryDevice, err := store.Device(st.Root())
+		if err != nil {
+			return nil, err
+		}
+		secondaryDevice, err := store.Device(c.SecondaryCacheRoot)
+		if err != nil {
+			return nil, fmt.Errorf("locate the secondary cache filesystem: %w", err)
+		}
+		if primaryDevice == secondaryDevice {
+			return nil, fmt.Errorf("the secondary cache must be on a separate filesystem")
+		}
+		secondary, err = store.Open(c.SecondaryCacheRoot)
+		if err != nil {
+			return nil, fmt.Errorf("open the secondary cache: %w", err)
+		}
+	}
+
 	return &Manager{
 		Manager:                mgr,
 		Store:                  st,
+		SecondaryStore:         secondary,
 		NodeName:               c.NodeName,
 		KubeletDir:             c.KubeletDir,
 		CSISocket:              c.CSISocket,

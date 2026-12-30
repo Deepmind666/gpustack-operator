@@ -176,6 +176,8 @@ type Driver struct {
 	KubeletDir string
 
 	Store *store.Store
+	// SecondaryStore supplies verified model replicas when the primary cache misses.
+	SecondaryStore *store.Store
 	// Artifacts reads ModelArtifacts from the informer cache, never with a GET per call.
 	Artifacts ctrlcli.Reader
 	// APIReader verifies live Pod ownership and public source discovery for a
@@ -308,10 +310,26 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 		return nil, status.Errorf(codes.Internal, "check the target: %v", err)
 	}
 	if mounted {
-		if d.Store.IsPublished(hex) {
-			marker, merr := d.Store.ReadMarker(hex)
+		cache := d.Store
+		if d.SecondaryStore != nil {
+			ref, found, err := d.SecondaryStore.ReadRef(req.GetVolumeId())
+			if err != nil {
+				return nil, recordReferenceError(err)
+			}
+			if found {
+				if ref.TargetPath != target || ref.Hex != hex || artifactKind != modelstore.ArtifactKindModel {
+					return nil, status.Error(codes.FailedPrecondition, "the target does not match its secondary cache reference")
+				}
+				cache = d.SecondaryStore
+			}
+		}
+		if cache.IsPublished(hex) {
+			marker, merr := cache.ReadMarker(hex)
 			if merr != nil {
 				return nil, status.Errorf(codes.Internal, "read the published marker: %v", merr)
+			}
+			if cache == d.SecondaryStore && store.HexOf(marker.Digest) != hex {
+				return nil, status.Error(codes.Internal, "the secondary cache marker does not match the requested digest")
 			}
 			if rule, msg := authorizeMarkerKind(artifactKind, namespace, attrs, marker); rule != "" {
 				metrics.Mounts.WithLabelValues(metrics.MountDenied).Inc()
@@ -342,9 +360,19 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 	// a tree is claimed while it is still published, and a mount whose reference cannot be written
 	// fails rather than serve a tree the collector does not know is mounted.
 	result := metrics.MountHit
-	published, err := d.Store.Claim(ctx, ref)
+	cache := d.Store
+	published, err := cache.Claim(ctx, ref)
 	if err != nil {
 		return nil, recordReferenceError(err)
+	}
+	if !published && artifactKind == modelstore.ArtifactKindModel && d.SecondaryStore != nil {
+		published, err = d.SecondaryStore.Claim(ctx, ref)
+		if err != nil {
+			return nil, recordReferenceError(err)
+		}
+		if published {
+			cache = d.SecondaryStore
+		}
 	}
 	if !published {
 		p := d.Materializer.Ensure(ctx, Request{Hex: hex, Source: reqSource, Token: req.GetSecrets()[secretTokenKey]})
@@ -362,24 +390,28 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 		}
 	}
 
-	marker, err := d.Store.ReadMarker(hex)
+	marker, err := cache.ReadMarker(hex)
 	if err != nil {
-		d.dropRef(ref)
+		d.dropRef(cache, ref)
 		return nil, status.Errorf(codes.Internal, "read the published marker: %v", err)
 	}
+	if cache == d.SecondaryStore && store.HexOf(marker.Digest) != hex {
+		d.dropRef(cache, ref)
+		return nil, status.Error(codes.Internal, "the secondary cache marker does not match the requested digest")
+	}
 	if rule, msg := authorizeMarkerKind(artifactKind, namespace, attrs, marker); rule != "" {
-		d.dropRef(ref)
+		d.dropRef(cache, ref)
 		metrics.Mounts.WithLabelValues(metrics.MountDenied).Inc()
 		klog.V(2).InfoS("mount refused", "rule", rule, "pod", namespace+"/"+vc[attrPodName], "volumeID", req.GetVolumeId())
 		return nil, status.Error(codes.PermissionDenied, msg)
 	}
 
 	if err := os.MkdirAll(target, 0o750); err != nil {
-		d.dropRef(ref)
+		d.dropRef(cache, ref)
 		return nil, status.Errorf(codes.Internal, "create the target: %v", err)
 	}
-	if err := d.Mounter.BindReadOnly(d.Store.PublishedTree(hex), target); err != nil {
-		d.dropRef(ref)
+	if err := d.Mounter.BindReadOnly(cache.PublishedTree(hex), target); err != nil {
+		d.dropRef(cache, ref)
 		return nil, status.Errorf(codes.Internal, "mount: %v", err)
 	}
 	metrics.Mounts.WithLabelValues(result).Inc()
@@ -405,8 +437,8 @@ func recordReferenceError(err error) error {
 }
 
 // dropRef removes the reference of a mount that did not happen, so the tree is not kept for it.
-func (d *Driver) dropRef(ref store.Ref) {
-	if err := d.Store.RemoveRef(ref.VolumeID); err != nil {
+func (d *Driver) dropRef(cache *store.Store, ref store.Ref) {
+	if err := cache.RemoveRef(ref.VolumeID); err != nil {
 		klog.ErrorS(err, "remove the reference of a failed mount", "volumeID", ref.VolumeID)
 	}
 }
@@ -438,17 +470,21 @@ func (d *Driver) NodeUnpublishVolume(_ context.Context, req *csi.NodeUnpublishVo
 		return nil, status.Errorf(codes.Internal, "remove the target: %v", err)
 	}
 
-	ref, found, err := d.Store.ReadRef(req.GetVolumeId())
-	if err != nil {
-		klog.ErrorS(err, "read the reference", "volumeID", req.GetVolumeId())
-	}
-	if err := d.Store.RemoveRef(req.GetVolumeId()); err != nil {
-		klog.ErrorS(err, "remove the reference", "volumeID", req.GetVolumeId())
-	}
-	// A removed reference is a use that ended, whether or not the target was still mounted: a mount
-	// lost to a reboot or cleaned up by hand was still in use until then.
-	if found && d.Events != nil {
-		d.Events.Unmounted(ref.Hex)
+	for _, cache := range []*store.Store{d.Store, d.SecondaryStore} {
+		if cache == nil {
+			continue
+		}
+		ref, found, err := cache.ReadRef(req.GetVolumeId())
+		if err != nil {
+			klog.ErrorS(err, "read the reference", "volumeID", req.GetVolumeId())
+		}
+		if err := cache.RemoveRef(req.GetVolumeId()); err != nil {
+			klog.ErrorS(err, "remove the reference", "volumeID", req.GetVolumeId())
+		}
+		// A reference is a use that ended even when the mount was lost before this call.
+		if found && d.Events != nil {
+			d.Events.Unmounted(ref.Hex)
+		}
 	}
 
 	return &csi.NodeUnpublishVolumeResponse{}, nil

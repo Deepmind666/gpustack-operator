@@ -45,8 +45,9 @@ import (
 // Manager is the model-manager plugin on one node: the CSI services, the materializer, the collector
 // and the reporter over the node's cache.
 type Manager struct {
-	Manager *manager.Manager
-	Store   *store.Store
+	Manager        *manager.Manager
+	Store          *store.Store
+	SecondaryStore *store.Store
 
 	NodeName   string
 	KubeletDir string
@@ -146,17 +147,18 @@ func (m *Manager) Start(ctx context.Context) error {
 	cm.GetWebhookServer().Register(modelstore.KernelSourcesPath, kernelSourcesServer.Handler())
 
 	d := &driver.Driver{
-		Name:         modelstore.DriverName,
-		Version:      version.Get(),
-		NodeID:       m.NodeName,
-		KubeletDir:   m.KubeletDir,
-		Store:        m.Store,
-		Artifacts:    cm.GetCache(),
-		APIReader:    cm.GetAPIReader(),
-		Ready:        m.ready.Load,
-		Mounter:      driver.HostMounter{},
-		Materializer: materializer,
-		Events:       reporter,
+		Name:           modelstore.DriverName,
+		Version:        version.Get(),
+		NodeID:         m.NodeName,
+		KubeletDir:     m.KubeletDir,
+		Store:          m.Store,
+		SecondaryStore: m.SecondaryStore,
+		Artifacts:      cm.GetCache(),
+		APIReader:      cm.GetAPIReader(),
+		Ready:          m.ready.Load,
+		Mounter:        driver.HostMounter{},
+		Materializer:   materializer,
+		Events:         reporter,
 	}
 
 	gp := gox.GroupWithContextIn(ctx)
@@ -287,6 +289,19 @@ func (m *Manager) rebuild(ctx context.Context) error {
 	}
 	klog.InfoS("rebuilt references", "kept", len(rebuilt.Kept), "corrected", len(rebuilt.Corrected),
 		"adopted", len(rebuilt.Adopted), "dropped", len(rebuilt.Dropped))
+
+	if m.SecondaryStore != nil {
+		secondaryDevice, err := store.Device(m.SecondaryStore.Root())
+		if err != nil {
+			return err
+		}
+		if secondaryDevice == device {
+			return fmt.Errorf("the secondary cache must be on a separate filesystem")
+		}
+		if _, err := m.SecondaryStore.Rebuild(ctx, mounts, secondaryDevice); err != nil {
+			return fmt.Errorf("rebuild secondary cache references: %w", err)
+		}
+	}
 
 	return nil
 }
