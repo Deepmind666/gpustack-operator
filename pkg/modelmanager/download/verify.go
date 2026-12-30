@@ -75,13 +75,15 @@ func VerifyContent(ctx context.Context, r io.Reader, digest string, size int64) 
 	if err != nil {
 		return err
 	}
+	buf := make([]byte, 128<<10)
+	chunk := &io.LimitedReader{R: r}
 	for ctx.Err() == nil {
-		_, err := io.CopyN(v, r, 1<<20)
-		if err == io.EOF {
-			return v.check("cache replica")
-		}
-		if err != nil {
+		chunk.N = 1 << 20
+		if _, err := io.CopyBuffer(v, chunk, buf); err != nil {
 			return err
+		}
+		if chunk.N > 0 {
+			return v.check("cache replica")
 		}
 	}
 	return ctx.Err()

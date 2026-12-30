@@ -642,9 +642,7 @@ func (s *Store) copyPublishedReplica(ctx context.Context, hex string, dst *Store
 	if err != nil {
 		return err
 	}
-	defer func() {
-		err = errors.Join(err, removeAllWritable(a.Dir()))
-	}()
+	defer func() { err = errors.Join(err, removeAllWritable(a.Dir())) }()
 	if err := verifyReplicaTree(ctx, generation.Name(), hex, marker, a, syncFile); err != nil {
 		return err
 	}
@@ -698,8 +696,7 @@ func verifyReplicaTree(ctx context.Context, dir, hex string, marker Marker, dst 
 	return ctx.Err()
 }
 
-func transferReplicaFile(ctx context.Context, root *os.File, entry modelartifact.ManifestEntry,
-	dst *Attempt, syncFile func(*os.File) error) error {
+func transferReplicaFile(ctx context.Context, root *os.File, entry modelartifact.ManifestEntry, dst *Attempt, syncFile func(*os.File) error) error {
 	f, size, err := OpenRelRegularSingleLink(root, entry.Path)
 	if err != nil {
 		return err
