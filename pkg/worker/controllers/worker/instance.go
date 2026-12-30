@@ -876,6 +876,15 @@ func (r *InstanceReconciler) convertPodFromInstance(
 		}
 	}
 
+	// An ephemeral Instance keeps its UID across starts. Snapshot only the server's
+	// run label at Pod creation; never retag an existing Pod on reconcile.
+	const runLabel = "gpustack.ai/run-id"
+	if inst.Spec.Volume.Ephemeral != nil && inst.Spec.Volume.Persistent == nil {
+		if run := inst.Labels[runLabel]; len(run) == 32 && strings.Trim(run, "0123456789abcdef") == "" {
+			pod.Labels[runLabel] = run
+		}
+	}
+
 	systemmeta.NoteResource(pod, "instances", nil)
 	kubemeta.ControlOnWithoutBlock(pod, inst, workercore.SchemeGroupVersionKind("Instance"))
 
