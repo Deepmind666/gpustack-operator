@@ -860,9 +860,9 @@ func (r *InstanceReconciler) convertPodFromInstance(
 		if w.Render == nil || preferred[w.Render.ManifestDigest] {
 			continue
 		}
-		if term := w.placementPreference(ctx, r.Client); term != nil {
+		if terms := w.placementPreference(ctx, r.Client); len(terms) > 0 {
 			preferred[w.Render.ManifestDigest] = true
-			injectModelPlacementPreference(pod, term)
+			injectModelPlacementPreference(pod, terms...)
 		}
 	}
 

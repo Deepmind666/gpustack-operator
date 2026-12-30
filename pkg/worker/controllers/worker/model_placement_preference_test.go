@@ -156,16 +156,16 @@ func TestModelPlacementPreferenceCandidates(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			cli := newModelDeploymentClient(c.objs...)
 
-			term := modelPlacementPreference(context.Background(), cli, testArtifactDigest)
+			terms := modelPlacementPreference(context.Background(), cli, testArtifactDigest)
 			if c.want == nil {
-				assert.Nil(t, term, "no candidate adds no term")
+				assert.Empty(t, terms, "no candidate adds no term")
 				return
 			}
-			require.NotNil(t, term)
-			assert.Equal(t, int32(modelPlacementPreferenceWeight), term.Weight)
+			require.Len(t, terms, 1)
+			assert.Equal(t, int32(modelPlacementPreferenceWeight), terms[0].Weight)
 			assert.Equal(t, []core.NodeSelectorRequirement{
 				{Key: core.LabelHostname, Operator: core.NodeSelectorOpIn, Values: c.want},
-			}, term.Preference.MatchExpressions)
+			}, terms[0].Preference.MatchExpressions)
 		})
 	}
 }
@@ -293,13 +293,13 @@ func TestModelPlacementPreferenceResolve(t *testing.T) {
 
 			w, err := resolveModelArtifactWeights(context.Background(), cli, "team-a", "qwen", 1, c.nodeOnly, nil)
 			require.NoError(t, err)
-			term := w.placementPreference(context.Background(), cli)
+			terms := w.placementPreference(context.Background(), cli)
 			if !c.want {
-				assert.Nil(t, term)
+				assert.Empty(t, terms)
 				return
 			}
-			require.NotNil(t, term)
-			assert.Equal(t, []string{"n1"}, term.Preference.MatchExpressions[0].Values)
+			require.Len(t, terms, 1)
+			assert.Equal(t, []string{"n1"}, terms[0].Preference.MatchExpressions[0].Values)
 		})
 	}
 }

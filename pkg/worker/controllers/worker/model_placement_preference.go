@@ -17,10 +17,14 @@ import (
 )
 
 const (
-	// modelPlacementPreferenceWeight is the weight of the preferred term naming a digest's nodes. It
-	// is the weight the preference was measured with; TAS only compares scores with each other, so a
+	// modelPlacementPreferenceWeight is the weight of the preferred term naming a digest's Ready nodes.
+	// It is the weight the preference was measured with; TAS only compares scores with each other, so a
 	// Pod carrying one term is placed the same under any weight, and several terms weigh equally.
 	modelPlacementPreferenceWeight = 100
+
+	// modelPlacementWarmGap is subtracted from the Ready weight to form the warming tier's weight.
+	// Downloading hosts get lower scores, with distinct waits ordered below that starting weight.
+	modelPlacementWarmGap = 10
 
 	// modelPlacementMaxNodes bounds the hostnames one term names, so the size a preference adds to a
 	// Pod and to its Workload does not grow with the cluster.
@@ -30,22 +34,23 @@ const (
 	nodeModelStoreConditionReady = "Ready"
 )
 
-// modelPlacementCandidate is a node that holds a digest ready to mount.
+// modelPlacementCandidate is a node that holds a digest ready to mount or warming toward it.
 type modelPlacementCandidate struct {
 	node     string
 	hostname string
 	model    workercore.NodeModelStoreModel
+	wait     float64
 }
 
 // placementPreference returns the preference for the Pods these weights are mounted by: the nodes
-// holding a node-delivered digest ready to mount, the nodes kubelet reports holding an image
-// artifact's image, or nil for any other delivery, a blocked resolution, or a reference no node
-// holds.
+// holding a node-delivered digest ready to mount or warming toward it, the nodes kubelet reports
+// holding an image artifact's image, or nil for any other delivery, a blocked resolution, or a
+// reference no node holds.
 //
 // It walks every NodeModelStore, so it is computed only by a pass that creates Pods, once for all of
 // them: that keeps a reconcile that creates nothing from paying for it, and gives every member of a
 // replica the same term, which Kueue needs because it builds the replica's PodSet from one member.
-func (w *modelArtifactWeights) placementPreference(ctx context.Context, cli ctrlcli.Reader) *core.PreferredSchedulingTerm {
+func (w *modelArtifactWeights) placementPreference(ctx context.Context, cli ctrlcli.Reader) []*core.PreferredSchedulingTerm {
 	if w == nil || w.Blocked || w.Render == nil {
 		return nil
 	}
@@ -57,9 +62,13 @@ func (w *modelArtifactWeights) placementPreference(ctx context.Context, cli ctrl
 		// A remote replica's locality answer is the SOURCE's: the nodes whose source runtime
 		// serves the digest are the ones its transfer reads from, so preferring them is the same
 		// placement gain the disk preference gives a node-delivered mount.
-		return modelPlacementModelTransferPreference(ctx, cli, w.Render.ManifestDigest)
+		if term := modelPlacementModelTransferPreference(ctx, cli, w.Render.ManifestDigest); term != nil {
+			return []*core.PreferredSchedulingTerm{term}
+		}
 	case workercore.ModelDeploymentModelDeliveryImage:
-		return modelPlacementImagePreference(ctx, cli, w.Render.ImageReference)
+		if term := modelPlacementImagePreference(ctx, cli, w.Render.ImageReference); term != nil {
+			return []*core.PreferredSchedulingTerm{term}
+		}
 	}
 	return nil
 }
@@ -175,22 +184,27 @@ func modelPlacementImagePreference(ctx context.Context, cli ctrlcli.Reader, refe
 	}
 }
 
-// modelPlacementPreference returns the preferred node-affinity term naming the nodes that hold digest
-// ready to mount, or nil when none does.
+// modelPlacementPreference returns the preferred node-affinity terms naming the nodes that hold digest
+// ready to mount or warming toward it, ordered by weight descending. It returns nil when no node holds
+// or is warming the digest.
 //
 // A PREFERENCE, NEVER A FILTER. Kueue's topology-aware scheduling reads the term as a node score among
 // the nodes that already fit the Pod, so a wrong or stale entry costs at most one download on another
 // node. For the same reason a read that fails yields no term rather than an error: holding a Pod back
 // because its preference could not be computed would put the file location ahead of compute.
 //
-// A node counts only while three things hold: its NodeModelStore lists the digest Ready, that object's
+// A Ready node counts while three things hold: its NodeModelStore lists the digest Ready, that object's
 // Ready condition is True, and its CSINode lists the plugin's driver now. The third is there because
 // the object does not say when it went stale: a node the plugin left keeps its object and a Ready
 // condition that stops changing, while kubelet drops the driver from CSINode.
 //
+// A Downloading node with valid progress gets a lower weight based on its optimistic wait
+// (missing bytes divided by the configured rate limit). The limit can overstate throughput.
+// Nodes without valid inputs get no score.
+//
 // The values are the nodes' kubernetes.io/hostname labels, not their names: TAS keys its nodes by that
 // label, and some providers set it to something other than the Node's name.
-func modelPlacementPreference(ctx context.Context, cli ctrlcli.Reader, digest string) *core.PreferredSchedulingTerm {
+func modelPlacementPreference(ctx context.Context, cli ctrlcli.Reader, digest string) []*core.PreferredSchedulingTerm {
 	logger := ctrllog.FromContext(ctx)
 
 	stores := new(workercore.NodeModelStoreList)
@@ -199,16 +213,29 @@ func modelPlacementPreference(ctx context.Context, cli ctrlcli.Reader, digest st
 		return nil
 	}
 
-	var candidates []modelPlacementCandidate
+	var readyCandidates []modelPlacementCandidate
+	var warmingCandidates []modelPlacementCandidate
 	for i := range stores.Items {
 		nms := &stores.Items[i]
 		if !nodeModelStoreReady(nms) {
 			continue
 		}
+
 		j := slices.IndexFunc(nms.Status.Models, func(m workercore.NodeModelStoreModel) bool {
 			return m.Digest == digest && m.State == workercore.NodeModelStoreModelStateReady
 		})
-		if j < 0 {
+		ready := j >= 0
+		if !ready {
+			j = slices.IndexFunc(nms.Status.Models, func(m workercore.NodeModelStoreModel) bool {
+				return m.Digest == digest && m.State == workercore.NodeModelStoreModelStateDownloading
+			})
+			if j < 0 {
+				continue
+			}
+		}
+		model := nms.Status.Models[j]
+		rate := nms.Spec.Download.BytesPerSecond
+		if !ready && (model.DownloadedBytes < 0 || model.DownloadedBytes >= model.SizeBytes || rate <= 0) {
 			continue
 		}
 
@@ -235,18 +262,59 @@ func modelPlacementPreference(ctx context.Context, cli ctrlcli.Reader, digest st
 			continue
 		}
 
-		candidates = append(candidates, modelPlacementCandidate{node: nms.Name, hostname: hostname, model: nms.Status.Models[j]})
+		candidate := modelPlacementCandidate{node: nms.Name, hostname: hostname, model: model}
+		if ready {
+			readyCandidates = append(readyCandidates, candidate)
+		} else {
+			candidate.wait = float64(model.SizeBytes-model.DownloadedBytes) / float64(rate)
+			warmingCandidates = append(warmingCandidates, candidate)
+		}
 	}
 
-	hostnames := modelPlacementHostnames(candidates)
-	if len(hostnames) == 0 {
-		return nil
+	var terms []*core.PreferredSchedulingTerm
+	readyHostnames := modelPlacementHostnames(readyCandidates)
+	if len(readyHostnames) > 0 {
+		terms = append(terms, placementHostnameTerm(modelPlacementPreferenceWeight, readyHostnames))
+	}
+	slices.SortFunc(warmingCandidates, func(a, b modelPlacementCandidate) int {
+		if order := cmp.Compare(a.wait, b.wait); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.node, b.node)
+	})
+	seen := make(map[string]bool, modelPlacementMaxNodes)
+	for _, hostname := range readyHostnames {
+		seen[hostname] = true
+	}
+	weight := int32(modelPlacementPreferenceWeight - modelPlacementWarmGap)
+	var previousWait float64
+	var warmingTerm *core.PreferredSchedulingTerm
+	for _, candidate := range warmingCandidates {
+		if len(seen) >= modelPlacementMaxNodes {
+			break
+		}
+		if seen[candidate.hostname] {
+			continue
+		}
+		if warmingTerm == nil || previousWait != candidate.wait {
+			warmingTerm = placementHostnameTerm(weight, nil)
+			terms = append(terms, warmingTerm)
+			previousWait = candidate.wait
+			weight--
+		}
+		expr := &warmingTerm.Preference.MatchExpressions[0]
+		expr.Values = append(expr.Values, candidate.hostname)
+		seen[candidate.hostname] = true
 	}
 
+	return terms
+}
+
+func placementHostnameTerm(weight int32, hosts []string) *core.PreferredSchedulingTerm {
 	return &core.PreferredSchedulingTerm{
-		Weight: modelPlacementPreferenceWeight,
+		Weight: weight,
 		Preference: core.NodeSelectorTerm{MatchExpressions: []core.NodeSelectorRequirement{
-			{Key: core.LabelHostname, Operator: core.NodeSelectorOpIn, Values: hostnames},
+			{Key: core.LabelHostname, Operator: core.NodeSelectorOpIn, Values: hosts},
 		}},
 	}
 }
@@ -296,25 +364,27 @@ func nodeModelStoreReady(nms *workercore.NodeModelStore) bool {
 	})
 }
 
-// injectModelPlacementPreference appends term to a Pod's preferred node affinity, keeping every term
+// injectModelPlacementPreference appends terms to a Pod's preferred node affinity, keeping every term
 // already there.
 //
 // A Pod asking Kueue for a preferred topology level gets nothing: with TASBalancedPlacement on, as the
 // chart has it, such a PodSet was measured to lose its node-affinity score entirely, so the term would
 // claim a preference that nothing honors.
-func injectModelPlacementPreference(pod *core.Pod, term *core.PreferredSchedulingTerm) {
-	if term == nil {
-		return
-	}
+func injectModelPlacementPreference(pod *core.Pod, terms ...*core.PreferredSchedulingTerm) {
 	if _, ok := pod.Annotations[kueue.PodSetPreferredTopologyAnnotation]; ok {
 		return
 	}
-	if pod.Spec.Affinity == nil {
-		pod.Spec.Affinity = &core.Affinity{}
+	for _, term := range terms {
+		if term == nil {
+			continue
+		}
+		if pod.Spec.Affinity == nil {
+			pod.Spec.Affinity = &core.Affinity{}
+		}
+		if pod.Spec.Affinity.NodeAffinity == nil {
+			pod.Spec.Affinity.NodeAffinity = &core.NodeAffinity{}
+		}
+		na := pod.Spec.Affinity.NodeAffinity
+		na.PreferredDuringSchedulingIgnoredDuringExecution = append(na.PreferredDuringSchedulingIgnoredDuringExecution, *term.DeepCopy())
 	}
-	if pod.Spec.Affinity.NodeAffinity == nil {
-		pod.Spec.Affinity.NodeAffinity = &core.NodeAffinity{}
-	}
-	na := pod.Spec.Affinity.NodeAffinity
-	na.PreferredDuringSchedulingIgnoredDuringExecution = append(na.PreferredDuringSchedulingIgnoredDuringExecution, *term.DeepCopy())
 }
