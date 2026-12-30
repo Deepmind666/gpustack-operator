@@ -47,6 +47,9 @@ func (u Usage) Percent() float64 {
 // Collector removes what the cache may remove.
 type Collector struct {
 	Store *store.Store
+	// Secondary enables verified demotion under pressure on the primary filesystem.
+	Secondary      *store.Store
+	SecondaryUsage func() (Usage, error)
 	// Usage reads the cache filesystem's usage.
 	Usage func() (Usage, error)
 	// Watermarks are the effective high and low watermarks, in percent, or why there are none to
@@ -307,7 +310,7 @@ func (c *Collector) collect(ctx context.Context, incoming int64) (Result, error)
 		if fits(res.Usage, incoming, low) {
 			break
 		}
-		if c.Downloading()[cand.hex] || (c.Pinned != nil && c.Pinned()[cand.hex]) || c.pendingExports()[cand.hex] {
+		if c.protected(cand.hex) {
 			continue
 		}
 		rec, err := c.Store.ReadDigest(cand.hex)
@@ -323,7 +326,13 @@ func (c *Collector) collect(ctx context.Context, incoming int64) (Result, error)
 		}
 		// The store checks live references under the lock a mount claims its tree with, and
 		// answers a caller whose context is done before it touches anything.
-		removed, refErr := c.Store.RemoveUnreferenced(ctx, cand.hex)
+		var removed bool
+		var refErr error
+		if c.Secondary == nil || (cand.kind != "" && cand.kind != store.MarkerKindModel) {
+			removed, refErr = c.Store.RemoveUnreferenced(ctx, cand.hex)
+		} else {
+			removed, refErr = c.demote(ctx, cand, high)
+		}
 		if refErr != nil {
 			// The caller's own cancellation is the collection's outcome, not a reason to skip.
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -500,6 +509,7 @@ func (*Collector) removed(res *Result, bytes int64) {
 
 type candidate struct {
 	hex      string
+	kind     string
 	size     int64
 	lastUsed time.Time
 }
@@ -534,7 +544,7 @@ func (c *Collector) candidates(now time.Time, referenced map[string]bool) ([]can
 		if now.Sub(lastUsed) < c.grace() {
 			continue
 		}
-		out = append(out, candidate{hex: hex, size: m.SizeBytes, lastUsed: lastUsed})
+		out = append(out, candidate{hex: hex, kind: m.Kind, size: m.SizeBytes, lastUsed: lastUsed})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].lastUsed.Before(out[j].lastUsed) })
 

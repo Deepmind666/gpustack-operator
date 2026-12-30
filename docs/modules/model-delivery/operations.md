@@ -152,6 +152,14 @@ oldest *`lastUsedTime`* entries down to the low watermark while skipping mounted
 - **Stale partials and failures**: Idle partial downloads and disk-absent `Failed` status entries
   expire after `24h`.
 
+With a secondary cache configured, collection moves unreferenced, unpinned model trees in
+least-recently-used order when primary usage or a new reservation exceeds the high watermark. It stops when the primary
+reaches its low watermark. A new secondary copy must fit within the high watermark and pass
+verification before the collector can release the primary tree.
+
+A full or failed secondary cache keeps the primary copy and can leave the primary over its watermark.
+Secondary copies are retained and can serve later CSI mounts.
+
 ### Cache capacity accounting
 
 Watermarks measure total filesystem usage (including root-reserved blocks), and active downloads
